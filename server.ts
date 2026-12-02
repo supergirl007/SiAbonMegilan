@@ -20,12 +20,12 @@ async function startServer() {
   // Mock Database (In-Memory for Prototype)
   const db = {
     users: [
-      { id: 1, nip: '123456', name: 'Admin User', email: 'admin@puskesmas.com', role: 'admin', password: 'password', office: 'Kantor Induk', group: 'Superadmin' },
-      { id: 2, nip: '654321', name: 'Regular User', email: 'user@puskesmas.com', role: 'user', password: 'password', office: 'Pustu A' },
+      { id: 1, nip: '', name: 'Admin User', email: 'admin@puskesmas.com', role: 'admin', password: '', office: 'Kantor Induk', group: 'Superadmin' },
+      { id: 2, nip: '', name: 'Regular User', email: 'user@puskesmas.com', role: 'user', password: '', office: 'Pustu A' },
     ],
     employees: [
-      { id: '1', name: 'Admin User', nip: '123456', office: 'Kantor Induk', email: 'admin@puskesmas.com', gender: 'Laki-laki', cluster: 'Klaster 1', unit: 'Manajemen' },
-      { id: '2', name: 'Regular User', nip: '654321', office: 'Pustu A', email: 'user@puskesmas.com', gender: 'Perempuan', cluster: 'Klaster 2', unit: 'Pustu' }
+      { id: '1', name: 'Admin User', nip: '', office: 'Kantor Induk', email: 'admin@puskesmas.com', gender: 'Laki-laki', cluster: 'Klaster 1', unit: 'Manajemen' },
+      { id: '2', name: 'Regular User', nip: '', office: 'Pustu A', email: 'user@puskesmas.com', gender: 'Perempuan', cluster: 'Klaster 2', unit: 'Pustu' }
     ],
     attendance: [],
     locations: [
