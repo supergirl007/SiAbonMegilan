@@ -147,13 +147,9 @@ export default function UserLeave() {
     });
   };
 
-  const getLocation = (): Promise<GeolocationPosition> => {
-    return new Promise((resolve, reject) => {
-      if (!navigator.geolocation) {
-        reject(new Error('Geolocation tidak didukung oleh browser ini'));
-      }
-      navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 10000 });
-    });
+  const getLocation = async (): Promise<GeolocationPosition> => {
+    const { getHighAccuracyPosition } = await import('@/lib/geolocation');
+    return getHighAccuracyPosition({ maxWaitMs: 10000 });
   };
 
   const getLeaveTypeLabel = (rawType: string) => {

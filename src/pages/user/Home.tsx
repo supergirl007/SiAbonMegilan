@@ -14,6 +14,7 @@ import { toast } from 'sonner';
 
 import { format } from 'date-fns';
 import { getServerTime } from '@/lib/time';
+import { getHighAccuracyPosition, reverseGeocodeIndonesian } from '@/lib/geolocation';
 
 const LEAVE_TYPES = ['izin', 'sakit', 'cuti', 'Cuti', 'dinas_luar'];
 
@@ -52,6 +53,7 @@ const resolveActiveShifts = (shifts: any[], user?: any, employees: any[] = []) =
 export default function UserHome() {
   const navigate = useNavigate();
   const webcamRef = useRef<Webcam>(null);
+  const locationRequestIdRef = useRef(0);
   const [location, setLocation] = useState<{ lat: number; lng: number; accuracy: number } | null>(null);
   const [locations, setLocations] = useState<{ id: string; desa: string; kecamatan: string; kabupaten: string; coordinates: string; radius: number }[]>([]);
   const [isLocating, setIsLocating] = useState(true);
@@ -839,134 +841,52 @@ export default function UserHome() {
     return () => intervals.forEach(i => clearInterval(i));
   }, [hasCheckedIn, hasCheckedOut, shiftEndTime, shifts, checkInTime, settings, user, employees, isTambahJaga, selectedFriendNip, replacingFriendNip, holidays]);
 
-  const fetchLocation = () => {
+  const fetchLocation = async () => {
+    const requestId = ++locationRequestIdRef.current;
+
     setIsLocating(true);
     setCanRefresh(false);
     setError(null);
     setAddress('');
     setLocation(null);
-    
+
     // Enable refresh button after 5 seconds if still locating
     const uiTimer = setTimeout(() => {
-      setCanRefresh(true);
+      if (locationRequestIdRef.current === requestId) {
+        setCanRefresh(true);
+      }
     }, 5000);
 
-    if (!navigator.geolocation) {
-      clearTimeout(uiTimer);
-      setError('Geolocation tidak didukung oleh browser ini.');
-      setIsLocating(false);
-      setCanRefresh(true);
-      return;
-    }
+    try {
+      const position = await getHighAccuracyPosition({
+        targetAccuracy: 35,
+        acceptableAccuracy: 100,
+        settleWindowMs: 2500,
+        maxWaitMs: 12000,
+        onProgress: (preliminary) => {
+          if (locationRequestIdRef.current !== requestId) return;
+          setLocation({
+            lat: preliminary.coords.latitude,
+            lng: preliminary.coords.longitude,
+            accuracy: preliminary.coords.accuracy,
+          });
+        },
+      });
 
-    let watchId: number | null = null;
-    let fallbackTimeout: NodeJS.Timeout;
-    let bestPos: GeolocationPosition | null = null;
-    let hasProcessed = false;
-
-    const processPosition = async (position: GeolocationPosition) => {
-      if (hasProcessed) return;
-      hasProcessed = true;
-      
-      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-      clearTimeout(fallbackTimeout);
+      if (locationRequestIdRef.current !== requestId) return;
       clearTimeout(uiTimer);
 
       const userLat = position.coords.latitude;
       const userLng = position.coords.longitude;
       const accuracy = position.coords.accuracy;
-      
-      console.log(`Detected Location: Lat ${userLat}, Lng ${userLng}, Accuracy ${accuracy}m`);
-      
+
+      // Keep the exact high-accuracy coordinates for both geofence check and geocoder
       setLocation({ lat: userLat, lng: userLng, accuracy });
-      
-      let detectedAddress = `${userLat.toFixed(5)}, ${userLng.toFixed(5)}`;
-      let fullAddressLower = '';
 
-      try {
-        const googleMapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY;
-        let googleMapsSuccess = false;
+      const geoResult = await reverseGeocodeIndonesian(userLat, userLng);
+      if (locationRequestIdRef.current !== requestId) return;
 
-        if (googleMapsApiKey) {
-          try {
-            const response = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${userLat},${userLng}&key=${googleMapsApiKey}`);
-            const data = await response.json();
-            if (data.results && data.results.length > 0) {
-              const result = data.results[0];
-              fullAddressLower = result.formatted_address.toLowerCase();
-              
-              if (data.plus_code && data.plus_code.compound_code) {
-                detectedAddress = data.plus_code.compound_code;
-              } else {
-                const components = result.address_components;
-                const getComponent = (type: string) => components.find((c: any) => c.types.includes(type))?.long_name;
-                
-                const village = getComponent('administrative_area_level_4') || getComponent('locality') || getComponent('sublocality');
-                const district = getComponent('administrative_area_level_3');
-                const regency = getComponent('administrative_area_level_2');
-                const state = getComponent('administrative_area_level_1');
-                const postal = getComponent('postal_code');
-                const country = getComponent('country');
-
-                const parts = [];
-                if (village) parts.push(village);
-                if (district) parts.push(district.toLowerCase().startsWith('kec') ? district : `Kec. ${district}`);
-                if (regency) parts.push(regency);
-                if (state) parts.push(state);
-                if (postal) parts.push(postal);
-                if (country) parts.push(country);
-                
-                detectedAddress = parts.length > 0 ? parts.join(', ') : result.formatted_address;
-              }
-              googleMapsSuccess = true;
-            } else {
-              console.warn("Google Maps Geocoding failed, falling back to Nominatim", data);
-            }
-          } catch (gmapErr) {
-            console.warn("Google Maps Geocoding error, falling back to Nominatim", gmapErr);
-          }
-        }
-        
-        if (!googleMapsSuccess) {
-          const response = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${userLat}&lon=${userLng}&zoom=14&addressdetails=1`);
-          if (!response.ok) throw new Error("Nominatim request failed");
-          const data = await response.json();
-          
-          if (data && data.address) {
-            const parts = [];
-            
-            // At zoom=14, we usually get village, county, state, country.
-            // Dibe / Dibee handling - occasionally OSM has spelling differences.
-            const village = data.address.village || data.address.town || data.address.city || data.address.municipality || data.address.hamlet || data.address.suburb;
-            const district = data.address.district || data.address.city_district; // might not be present at zoom 14, but just in case
-            const regency = data.address.county || data.address.region;
-            const state = data.address.state;
-            const postcode = data.address.postcode;
-            const country = data.address.country;
-
-            if (village) parts.push(village);
-            if (district) parts.push(district.toLowerCase().startsWith('kec') ? district : `Kec. ${district}`);
-            if (regency) parts.push(regency);
-            if (state) parts.push(state);
-            if (postcode) parts.push(postcode);
-            if (country) parts.push(country);
-            
-            if (parts.length > 0) {
-              detectedAddress = parts.join(', ');
-            } else {
-              detectedAddress = data.display_name || detectedAddress;
-            }
-            detectedAddress = detectedAddress.replace(/\bDibe\b/g, 'Dibee');
-            fullAddressLower = detectedAddress.toLowerCase();
-          } else if (data && data.display_name) {
-            detectedAddress = data.display_name;
-            fullAddressLower = data.display_name.toLowerCase();
-          }
-        }
-      } catch (err) {
-        console.error('Geocoding error:', err);
-      }
-      
+      const detectedAddress = geoResult.address || `${userLat.toFixed(5)}, ${userLng.toFixed(5)}`;
       setAddress(detectedAddress);
       
       const officeAddress = user?.office?.toLowerCase() || '';
@@ -1052,62 +972,21 @@ export default function UserHome() {
 
       setIsWithinRange(withinRange);
       if (!withinRange) {
-          if (closestDistance !== Infinity) {
-            setError(`Berada di luar jangkauan radius (Jarak: ${Math.round(closestDistance)}m, Radius diizinkan: ${activeRadius}m). Akurasi GPS Anda: ${Math.round(accuracy)}m.`);
-          } else {
-            setError('Lokasi kerja tidak ditemukan di sistem atau pengaturan koordinat tidak valid.');
-          }
+      if (closestDistance !== Infinity) {
+        setError(`Berada di luar jangkauan radius (Jarak: ${Math.round(closestDistance)}m, Radius diizinkan: ${activeRadius}m). Akurasi GPS Anda: ±${Math.round(accuracy)}m.`);
+      } else {
+        setError('Lokasi kerja tidak ditemukan di sistem atau pengaturan koordinat tidak valid.');
+      }
       }
       setIsLocating(false);
       setCanRefresh(true);
-    };
-
-    const options = { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 };
-
-    watchId = navigator.geolocation.watchPosition(
-      (position) => {
-        if (!bestPos || position.coords.accuracy < bestPos.coords.accuracy) {
-          bestPos = position;
-        }
-        // If accuracy is good enough (< 100 meters), process immediately
-        if (position.coords.accuracy <= 100) {
-          processPosition(position);
-        }
-      },
-      (err) => {
-        if (!hasProcessed) {
-          // If we have a fallback position even with an error, use it instead of failing
-          if (bestPos) {
-            processPosition(bestPos);
-          } else {
-             hasProcessed = true;
-             if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-             clearTimeout(fallbackTimeout);
-             clearTimeout(uiTimer);
-             setError(`Gagal mendapatkan lokasi (${err.message}). Pastikan GPS aktif dan izin diberikan.`);
-             setIsLocating(false);
-             setCanRefresh(true);
-          }
-        }
-      },
-      options
-    );
-
-    // Fallback: after 10 seconds, if no high-accuracy location is found, use the best available
-    fallbackTimeout = setTimeout(() => {
-      if (!hasProcessed) {
-        if (bestPos) {
-          processPosition(bestPos);
-        } else {
-          hasProcessed = true;
-          if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-          clearTimeout(uiTimer);
-          setError('Waktu pencarian lokasi terlalu lama. Akurasi belum memadai atau GPS terganggu. Silahkan refresh dan pastikan GPS Anda kuat.');
-          setIsLocating(false);
-          setCanRefresh(true);
-        }
-      }
-    }, 12000);
+    } catch (err: any) {
+      if (locationRequestIdRef.current !== requestId) return;
+      clearTimeout(uiTimer);
+      setError(err?.message || 'Gagal mendapatkan lokasi. Pastikan GPS aktif dan izin diberikan.');
+      setIsLocating(false);
+      setCanRefresh(true);
+    }
   };
 
   useEffect(() => {
@@ -1806,8 +1685,31 @@ export default function UserHome() {
                     </Button>
                   </div>
                   {location && (
-                    <div className="pl-6 text-xs">
-                      Akurasi: {location.accuracy.toFixed(1)} meter | Status: Aktif
+                    <div className="pl-6 text-xs flex items-center gap-2">
+                      <span>
+                        Akurasi GPS:{' '}
+                        <strong
+                          className={
+                            location.accuracy <= 35
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : location.accuracy <= 100
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-red-600 dark:text-red-400'
+                          }
+                        >
+                          ±{Math.round(location.accuracy)}m
+                        </strong>
+                      </span>
+                      <span className="text-slate-400">•</span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {isLocating
+                          ? 'Mengunci sinyal terbaik...'
+                          : location.accuracy <= 35
+                          ? 'Sinyal Akurat'
+                          : location.accuracy <= 100
+                          ? 'Cukup Akurat'
+                          : 'Kurang Akurat'}
+                      </span>
                     </div>
                   )}
                 </div>

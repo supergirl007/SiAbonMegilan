@@ -888,6 +888,146 @@ async function startServer() {
     res.json({ timestamp: Date.now() });
   });
 
+  // --- Reverse Geocoding Proxy (OSM Nominatim with 4-decimal ~11m cache) ---
+  const GEOCODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+  const GEOCODE_CACHE_MAX = 2000;
+  const geocodeCache = new Map<string, { address: string; expiresAt: number }>();
+  const geocodeInFlight = new Map<string, Promise<string>>();
+
+  function normalizeGeoCompare(value: string): string {
+    return value
+      .toLowerCase()
+      .replace(/^(dusun|dsn\.?|kampung|kp\.?|desa|kelurahan|kel\.?|kecamatan|kec\.?|kabupaten|kab\.?|kota)\s+/i, '')
+      .replace(/\bdibee\b/g, 'dibe')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  }
+
+  function formatIndonesianGeoAddress(data: any, lat: number, lng: number): string {
+    const coordFallback = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    const addr = data?.address;
+    if (!addr || typeof addr !== 'object') {
+      return data?.display_name
+        ? String(data.display_name).replace(/\bDibe\b/g, 'Dibee').trim()
+        : coordFallback;
+    }
+
+    const dusunRaw =
+      addr.hamlet || addr.neighbourhood || addr.quarter || addr.isolated_dwelling || '';
+    const desaRaw =
+      addr.village || addr.suburb || addr.town || addr.city_district || '';
+    const explicitKecamatan = addr.municipality || addr.city_district || addr.district || '';
+    const hasSeparateRegency = Boolean(addr.city || addr.regency);
+    const kecamatanRaw = explicitKecamatan || (hasSeparateRegency ? addr.county || '' : '');
+    const kabupatenRaw =
+      addr.city ||
+      addr.regency ||
+      (addr.county && normalizeGeoCompare(addr.county) !== normalizeGeoCompare(kecamatanRaw)
+        ? addr.county
+        : '');
+
+    const seen = new Set<string>();
+    const parts: string[] = [];
+
+    const hasPrefix = (value: string, prefixes: string[]) => {
+      const lower = value.toLowerCase();
+      return prefixes.some((p) => lower.startsWith(p));
+    };
+
+    const pushUnique = (raw: string, formatFn?: (clean: string) => string) => {
+      const clean = String(raw || '').replace(/\bDibe\b/g, 'Dibee').replace(/\s+/g, ' ').trim();
+      if (!clean) return;
+      const key = normalizeGeoCompare(clean);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      parts.push(formatFn ? formatFn(clean) : clean);
+    };
+
+    pushUnique(dusunRaw, (val) =>
+      hasPrefix(val, ['dusun', 'dsn', 'kampung', 'kp']) ? val : `Dusun ${val}`
+    );
+    pushUnique(desaRaw, (val) =>
+      hasPrefix(val, ['desa', 'kelurahan', 'kel.', 'kel ']) ? val : `Desa ${val}`
+    );
+    pushUnique(kecamatanRaw, (val) =>
+      hasPrefix(val, ['kecamatan', 'kec.', 'kec ']) ? val : `Kec. ${val}`
+    );
+    pushUnique(kabupatenRaw);
+
+    if (parts.length > 0) {
+      return parts.join(', ');
+    }
+
+    return data?.display_name
+      ? String(data.display_name).replace(/\bDibe\b/g, 'Dibee').trim()
+      : coordFallback;
+  }
+
+  app.get('/api/reverse-geocode', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({ error: 'Koordinat lat/lng tidak valid' });
+    }
+
+    const coordinates = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`; // ~11m grid
+    const now = Date.now();
+    const cached = geocodeCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return res.json({ address: cached.address, coordinates, source: 'cache' });
+    }
+
+    try {
+      let requestPromise = geocodeInFlight.get(cacheKey);
+      if (!requestPromise) {
+        requestPromise = (async () => {
+          const url =
+            `https://nominatim.openstreetmap.org/reverse?format=json` +
+            `&lat=${encodeURIComponent(lat.toFixed(6))}` +
+            `&lon=${encodeURIComponent(lng.toFixed(6))}` +
+            `&zoom=18&addressdetails=1&accept-language=id`;
+
+          const response = await fetch(url, {
+            headers: {
+              'User-Agent': 'SiAbonMegilan/1.0 (+https://siabonmegilan.qzz.io; contact: noreplay@siabonmegilan.qzz.io)',
+              'Accept-Language': 'id',
+            },
+            signal: AbortSignal.timeout(8000),
+          });
+
+          if (!response.ok) {
+            throw new Error(`Nominatim HTTP ${response.status}`);
+          }
+
+          const data = await response.json();
+          const formatted = formatIndonesianGeoAddress(data, lat, lng);
+
+          if (geocodeCache.size >= GEOCODE_CACHE_MAX) {
+            const oldestKey = geocodeCache.keys().next().value;
+            if (oldestKey) geocodeCache.delete(oldestKey);
+          }
+          geocodeCache.set(cacheKey, {
+            address: formatted,
+            expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS,
+          });
+
+          return formatted;
+        })().finally(() => {
+          geocodeInFlight.delete(cacheKey);
+        });
+        geocodeInFlight.set(cacheKey, requestPromise);
+      }
+
+      const address = await requestPromise;
+      return res.json({ address, coordinates, source: 'nominatim' });
+    } catch (error) {
+      console.warn('[ReverseGeocode] Nominatim fallback ke koordinat:', error instanceof Error ? error.message : error);
+      return res.json({ address: coordinates, coordinates, source: 'coordinates' });
+    }
+  });
+
   // --- Attendance API ---
   app.get('/api/attendance', (req, res) => {
     const { startDate, endDate } = req.query;
