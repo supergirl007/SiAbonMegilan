@@ -3,12 +3,27 @@ import cors from 'cors';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
-import { GoogleSpreadsheet } from 'google-spreadsheet';
-import { JWT } from 'google-auth-library';
 import { Resend } from 'resend';
 import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
+import {
+  TableName,
+  closeDatabase,
+  countRows,
+  deleteRowByPk,
+  findRowBy,
+  getAllRows,
+  getDbPath,
+  getRowByPk,
+  updateRowFields,
+  upsertMany,
+  upsertRow,
+} from './db/sqlite.js';
+import {
+  hydrateFromSheetsIfEmpty,
+  startSheetsSyncWorker,
+  triggerBackgroundSync,
+} from './services/sheetsSync.js';
 
 // Password hashing & timing-safe verification (backwards compatible with legacy plaintext rows)
 function hashPassword(plain: string): string {
@@ -53,158 +68,92 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-  // In-Memory Fallback Database (Populated only via env vars or runtime registration/setup)
-  const db = {
-    admins: [] as any[],
-    users: [] as any[],
-    employees: [] as any[],
-    attendance: [],
-    locations: [
-      { id: 1, name: 'Kantor Induk', lat: -7.250445, lng: 112.768845, radius: 300 },
-    ],
-    settings: {
+  // Default Settings (used only when Settings table is empty)
+  const DEFAULT_SETTINGS: Record<string, any> = {
+    appName: 'Si Abon Elite App',
+    companyName: 'Puskesmas Sehat',
+    headName: 'Dr. Budi Santoso',
+    address: 'Jl. Kesehatan No. 1, Kota Sehat',
+    mainLocation: '-7.250445, 112.768845',
+    tolerance: 15,
+    generalSettings: {
       appName: 'Si Abon Elite App',
       companyName: 'Puskesmas Sehat',
       headName: 'Dr. Budi Santoso',
       address: 'Jl. Kesehatan No. 1, Kota Sehat',
       mainLocation: '-7.250445, 112.768845',
-      tolerance: 15,
-      generalSettings: {
-        appName: 'Si Abon Elite App',
-        companyName: 'Puskesmas Sehat',
-        headName: 'Dr. Budi Santoso',
-        address: 'Jl. Kesehatan No. 1, Kota Sehat',
-        mainLocation: '-7.250445, 112.768845',
-      },
-      absensiSettings: {
-        tolerance: '15',
-        enableCountdown: true,
-        enableEarlyCheckout: true,
-        enableLateCheckIn: true,
-      },
     },
-    activitySchedules: [] as any[],
-    senamAttendance: [] as any[],
-    apelAttendance: [] as any[]
+    absensiSettings: {
+      tolerance: '15',
+      enableCountdown: true,
+      enableEarlyCheckout: true,
+      enableLateCheckIn: true,
+    },
   };
 
-  // Google Spreadsheet Setup
-  let doc: GoogleSpreadsheet | null = null;
-  let isDocLoaded = false;
-  let docLoadPromise: Promise<void> | null = null;
-  
-  // Cache for spreadsheet data
-  const cache: { [key: string]: { data: any; timestamp: number } } = {};
-    const inFlightRequests: { [key: string]: Promise<any> } = {};
-  const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes cache
-  const syncedSheets = new Set<string>();
-  
-  async function getCachedData(key: string, fetchFn: () => Promise<any>) {
-    if (cache[key] && Date.now() - cache[key].timestamp < CACHE_DURATION) {
-      return cache[key].data;
-    }
-    if (inFlightRequests[key]) {
-      return inFlightRequests[key];
-    }
-    const promise = fetchFn().then(data => {
-      cache[key] = { data, timestamp: Date.now() };
-      return data;
-    }).finally(() => {
-      delete inFlightRequests[key];
-    });
-    inFlightRequests[key] = promise;
-    return promise;
-  }
-  if (process.env.SPREADSHEET_ID && process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL && process.env.GOOGLE_PRIVATE_KEY) {
+  function safeParseJson<T>(raw: string, fallback: T): T {
+    if (!raw) return fallback;
     try {
-      let privateKey = process.env.GOOGLE_PRIVATE_KEY;
-      privateKey = privateKey.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n');
-      if (!privateKey.includes('\n')) {
-        privateKey = privateKey.replace(/-----BEGIN PRIVATE KEY-----/, '-----BEGIN PRIVATE KEY-----\n')
-          .replace(/-----END PRIVATE KEY-----/, '\n-----END PRIVATE KEY-----\n')
-          .replace(/(.{64})/g, '$1\n');
-      }
-      console.log('Attempting to connect to Google Sheets...');
-      const serviceAccountAuth = new JWT({
-        email: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
-        key: privateKey,
-        scopes: ['https://www.googleapis.com/auth/spreadsheets'],
-      });
-      doc = new GoogleSpreadsheet(process.env.SPREADSHEET_ID, serviceAccountAuth);
-      await doc.loadInfo();
-      isDocLoaded = true;
-      console.log('Google Spreadsheet connected successfully:', doc.title);
-    } catch (error) {
-      console.error('Failed to connect to Google Spreadsheet:', error);
-      doc = null;
-    }
-  } else {
-    console.warn('Google Sheets environment variables are missing.');
-  }
-
-  // Helper to get or create sheet
-  async function getSheet(title: string) {
-    if (!doc) {
-      console.error(`Cannot get sheet '${title}': Spreadsheet not connected.`);
-      return null;
-    }
-    try {
-      // Ensure doc is loaded
-      if (!isDocLoaded) {
-        if (!docLoadPromise) {
-          docLoadPromise = (async () => {
-            try {
-              if (doc) await doc.loadInfo();
-              isDocLoaded = true;
-            } finally {
-              docLoadPromise = null;
-            }
-          })();
-        }
-        await docLoadPromise;
-      }
-      const sheet = doc.sheetsByTitle[title];
-      if (!sheet) {
-        console.error(`Sheet '${title}' not found in spreadsheet.`);
-        return null;
-      }
-      return sheet;
-    } catch (error) {
-      console.error(`Error getting sheet ${title}:`, error);
-      return null;
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
     }
   }
 
-  // Helper to get or create sheet
-  async function getOrCreateSheet(title: string, headerValues: string[]) {
-    let sheet = await getSheet(title);
-    if (!sheet && doc) {
-      sheet = await doc.addSheet({ title, headerValues });
-      syncedSheets.add(title);
-    } else if (sheet && !syncedSheets.has(title)) {
-      try {
-        await sheet.loadHeaderRow();
-        const currentHeaders = sheet.headerValues;
-        let headersChanged = false;
-        const newHeaders = [...currentHeaders];
-        for (const header of headerValues) {
-          if (!newHeaders.includes(header)) {
-            newHeaders.push(header);
-            headersChanged = true;
-          }
-        }
-        if (headersChanged) {
-          await sheet.setHeaderRow(newHeaders);
-        }
-        syncedSheets.add(title);
-      } catch (e) {
-        // If sheet is empty, loadHeaderRow might throw. Set headers directly.
-        await sheet.setHeaderRow(headerValues);
-        syncedSheets.add(title);
-      }
+  function loadAllSettingsFromSqlite(): Record<string, any> {
+    const rows = getAllRows('Settings');
+    if (rows.length === 0) return {};
+    const settings: Record<string, any> = {};
+    for (const row of rows) {
+      if (!row.key) continue;
+      settings[row.key] = safeParseJson(row.value, row.value);
     }
-    return sheet;
+    return settings;
   }
+
+  function mapAttendanceRow(row: Record<string, string>) {
+    return {
+      id: row.id,
+      nip: row.nip,
+      name: row.name,
+      date: row.date,
+      time: row.time,
+      type: row.type,
+      location: safeParseJson<any>(row.location, row.location),
+      status: row.status,
+      photoUrl:
+        row.photoUrl && row.photoUrl.startsWith('data:')
+          ? `/api/attendance/${row.id}/photo`
+          : (row.photoUrl || ''),
+      shift: row.shift,
+    };
+  }
+
+  function mapActivityRow(row: Record<string, string>, type: 'senam' | 'apel') {
+    return {
+      id: row.id,
+      nip: row.nip,
+      name: row.name,
+      activityId: row.activityId || '',
+      activityName: row.activityName || (type === 'apel' ? 'Upacara Apel' : 'Senam Pagi'),
+      activityType: type,
+      date: row.date,
+      time: row.time,
+      location: row.location || '',
+      coordinates: row.coordinates || '',
+      distance: row.distance ? Number(row.distance) : 0,
+      status: row.status || 'Hadir',
+      photoUrl:
+        row.photoUrl && row.photoUrl.startsWith('data:')
+          ? `/api/activity-attendance/${type}/${row.id}/photo`
+          : (row.photoUrl || ''),
+    };
+  }
+
+  console.log(`[SQLite] Primary persistent database ready at: ${getDbPath()}`);
+
+  // One-time hydration from Google Sheets into SQLite ONLY for empty tables
+  await hydrateFromSheetsIfEmpty();
 
   function getEnvInitialAdmin() {
     const nip = (process.env.INITIAL_ADMIN_NIP || '').trim();
@@ -219,7 +168,7 @@ async function startServer() {
       group: 'Superadmin',
       isActive: true,
       access: ['Dashboard', 'Absensi', 'Master Data', 'Sistem', 'Laporan'],
-      password
+      password,
     };
   }
 
@@ -238,148 +187,117 @@ async function startServer() {
       gender: '',
       cluster: '',
       unit: '',
-      password
+      password,
     };
   }
 
-  async function bootstrapInitialAccounts() {
+  function bootstrapInitialAccounts() {
     const envAdmin = getEnvInitialAdmin();
     const envUser = getEnvInitialUser();
+    let seededAny = false;
 
-    if (doc) {
-      try {
-        if (envAdmin) {
-          const adminSheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
-          if (adminSheet) {
-            const rows = await adminSheet.getRows();
-            if (rows.length === 0) {
-              await adminSheet.addRow({
-                id: envAdmin.id,
-                name: envAdmin.name,
-                nip: envAdmin.nip,
-                email: envAdmin.email,
-                phone: envAdmin.phone,
-                group: envAdmin.group,
-                isActive: 'true',
-                access: JSON.stringify(envAdmin.access),
-                password: hashPassword(envAdmin.password)
-              });
-              delete cache['admins'];
-              console.log('Initial Superadmin seeded to Admins sheet from environment.');
-            }
-          }
-        }
-
-        if (envUser) {
-          const userSheet = await getOrCreateSheet('Users', ['id', 'nip', 'name', 'email', 'role', 'password', 'gender', 'cluster', 'unit', 'office', 'office2']);
-          const hashedPwd = hashPassword(envUser.password);
-          if (userSheet) {
-            const rows = await userSheet.getRows();
-            if (rows.length === 0) {
-              await userSheet.addRow({
-                id: envUser.id,
-                nip: envUser.nip,
-                name: envUser.name,
-                email: envUser.email,
-                role: 'user',
-                password: hashedPwd,
-                gender: '',
-                cluster: '',
-                unit: '',
-                office: envUser.office,
-                office2: ''
-              });
-              console.log('Initial user seeded to Users sheet from environment.');
-            }
-          }
-
-          const empSheet = await getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']);
-          if (empSheet) {
-            const empRows = await empSheet.getRows();
-            if (!empRows.some(r => String(r.get('nip') || '').trim() === envUser.nip)) {
-              await empSheet.addRow({
-                id: envUser.id,
-                name: envUser.name,
-                nip: envUser.nip,
-                office: envUser.office,
-                office2: '',
-                email: envUser.email,
-                gender: '',
-                cluster: '',
-                unit: '',
-                password: hashedPwd,
-                photoUrl: '',
-                photoUploadCount: '0'
-              });
-              delete cache['employees'];
-            }
-          }
-        }
-      } catch (error) {
-        console.error('Error bootstrapping initial accounts to spreadsheet:', error);
+    try {
+      if (envAdmin && countRows('Admins') === 0) {
+        upsertRow(
+          'Admins',
+          {
+            id: envAdmin.id,
+            name: envAdmin.name,
+            nip: envAdmin.nip,
+            email: envAdmin.email,
+            phone: envAdmin.phone,
+            group: envAdmin.group,
+            isActive: 'true',
+            access: JSON.stringify(envAdmin.access),
+            password: hashPassword(envAdmin.password),
+          },
+          0
+        );
+        seededAny = true;
+        console.log('[SQLite] Initial Superadmin seeded from environment.');
       }
-    } else {
-      if (envAdmin && !db.admins.some(a => a.nip === envAdmin.nip)) {
-        db.admins.push({
-          ...envAdmin,
-          password: hashPassword(envAdmin.password)
-        });
-      }
-      if (envUser && !db.users.some(u => u.nip === envUser.nip)) {
+
+      if (envUser) {
         const hashedPwd = hashPassword(envUser.password);
-        db.users.push({ ...envUser, password: hashedPwd });
-        if (!db.employees.some(e => e.nip === envUser.nip)) {
-          db.employees.push({
-            id: envUser.id,
-            name: envUser.name,
-            nip: envUser.nip,
-            office: envUser.office,
-            office2: '',
-            email: envUser.email,
-            gender: '',
-            cluster: '',
-            unit: '',
-            password: hashedPwd
-          });
+        if (countRows('Users') === 0) {
+          upsertRow(
+            'Users',
+            {
+              id: envUser.id,
+              nip: envUser.nip,
+              name: envUser.name,
+              email: envUser.email,
+              role: 'user',
+              password: hashedPwd,
+              gender: '',
+              cluster: '',
+              unit: '',
+              office: envUser.office,
+              office2: '',
+            },
+            0
+          );
+          seededAny = true;
+          console.log('[SQLite] Initial user seeded from environment.');
+        }
+
+        if (!findRowBy('Employees', 'nip', envUser.nip)) {
+          upsertRow(
+            'Employees',
+            {
+              id: envUser.id,
+              name: envUser.name,
+              nip: envUser.nip,
+              office: envUser.office,
+              office2: '',
+              email: envUser.email,
+              gender: '',
+              cluster: '',
+              unit: '',
+              password: hashedPwd,
+              photoUrl: '',
+              photoUploadCount: '0',
+            },
+            0
+          );
+          seededAny = true;
         }
       }
+    } catch (error) {
+      console.error('Error bootstrapping initial accounts:', error);
+    }
+
+    if (seededAny) {
+      triggerBackgroundSync();
     }
   }
 
-  await bootstrapInitialAccounts();
+  bootstrapInitialAccounts();
+
+  // Start direct Google Sheets background sync worker
+  startSheetsSyncWorker();
 
   // API Routes
 
   // --- Initial Installation Setup API ---
-  app.get('/api/setup/status', async (req, res) => {
+  app.get('/api/setup/status', (_req, res) => {
     const envAdmin = getEnvInitialAdmin();
-    let hasStoredAdmin = false;
-
-    if (doc) {
-      try {
-        const adminSheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
-        if (adminSheet) {
-          const rows = await adminSheet.getRows();
-          hasStoredAdmin = rows.length > 0;
-        }
-      } catch (error) {
-        console.error('Error checking setup status:', error);
-      }
-    } else {
-      hasStoredAdmin = db.admins.length > 0;
-    }
+    const hasStoredAdmin = countRows('Admins') > 0;
 
     res.json({
       needsSetup: !envAdmin && !hasStoredAdmin,
       hasEnvAdmin: Boolean(envAdmin),
-      hasDefaultEmployeePassword: Boolean((process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim())
+      hasDefaultEmployeePassword: Boolean((process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim()),
     });
   });
 
-  app.post('/api/setup/init', async (req, res) => {
+  app.post('/api/setup/init', (req, res) => {
     const envAdmin = getEnvInitialAdmin();
     if (envAdmin) {
-      return res.status(403).json({ success: false, message: 'Admin awal sudah dikonfigurasi melalui environment variable.' });
+      return res.status(403).json({
+        success: false,
+        message: 'Admin awal sudah dikonfigurasi melalui environment variable.',
+      });
     }
 
     const name = String(req.body.name || '').trim();
@@ -395,351 +313,275 @@ async function startServer() {
       return res.status(400).json({ success: false, message: 'Kata sandi minimal 6 karakter.' });
     }
 
-    const adminPayload = {
-      id: Date.now().toString(),
-      name,
-      nip,
-      email,
-      phone,
-      group: 'Superadmin',
-      isActive: true,
-      access: ['Dashboard', 'Absensi', 'Master Data', 'Sistem', 'Laporan'],
-      password: hashPassword(password)
-    };
-
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
-        if (!sheet) {
-          return res.status(500).json({ success: false, message: 'Spreadsheet tidak tersedia.' });
-        }
-        const existingRows = await sheet.getRows();
-        if (existingRows.length > 0) {
-          return res.status(403).json({ success: false, message: 'Pengaturan awal sudah selesai. Silakan login.' });
-        }
-        await sheet.addRow({
-          ...adminPayload,
-          isActive: 'true',
-          access: JSON.stringify(adminPayload.access)
-        });
-        delete cache['admins'];
-      } catch (error) {
-        console.error('Error initializing first admin:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menyimpan akun Superadmin awal.' });
-      }
-    } else {
-      if (db.admins.length > 0) {
-        return res.status(403).json({ success: false, message: 'Pengaturan awal sudah selesai. Silakan login.' });
-      }
-      db.admins.push(adminPayload);
+    if (countRows('Admins') > 0) {
+      return res.status(403).json({ success: false, message: 'Pengaturan awal sudah selesai. Silakan login.' });
     }
 
-    res.json({ success: true, message: 'Akun Superadmin awal berhasil dibuat. Silakan masuk.' });
+    try {
+      upsertRow(
+        'Admins',
+        {
+          id: Date.now().toString(),
+          name,
+          nip,
+          email,
+          phone,
+          group: 'Superadmin',
+          isActive: 'true',
+          access: JSON.stringify(['Dashboard', 'Absensi', 'Master Data', 'Sistem', 'Laporan']),
+          password: hashPassword(password),
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Akun Superadmin awal berhasil dibuat. Silakan masuk.' });
+    } catch (error) {
+      console.error('Error initializing first admin:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan akun Superadmin awal.' });
+    }
   });
 
   // --- Employees API ---
-  app.get('/api/employees', async (req, res) => {
-    if (doc) {
-      try {
-        const employees = await getCachedData('employees', async () => {
-          const sheet = await getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              name: row.get('name'),
-              nip: row.get('nip'),
-              office: row.get('office'),
-              office2: row.get('office2'),
-              email: row.get('email'),
-              gender: row.get('gender'),
-              cluster: row.get('cluster'),
-              unit: row.get('unit'),
-              photoUrl: row.get('photoUrl'),
-              photoUploadCount: row.get('photoUploadCount') ? parseInt(row.get('photoUploadCount'), 10) : 0
-            }));
-          }
-          return [];
-        });
-        return res.json(employees);
-      } catch (error) {
-        console.error('Error fetching employees from spreadsheet:', error);
-      }
+  app.get('/api/employees', (_req, res) => {
+    try {
+      const employees = getAllRows('Employees').map((row) => ({
+        id: row.id,
+        name: row.name,
+        nip: row.nip,
+        office: row.office,
+        office2: row.office2,
+        email: row.email,
+        gender: row.gender,
+        cluster: row.cluster,
+        unit: row.unit,
+        photoUrl: row.photoUrl,
+        photoUploadCount: row.photoUploadCount ? parseInt(row.photoUploadCount, 10) : 0,
+      }));
+      return res.json(employees);
+    } catch (error) {
+      console.error('Error fetching employees from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json(db.employees.map(({ password: _pwd, ...rest }: any) => rest));
   });
 
-  app.post('/api/employees', async (req, res) => {
+  app.post('/api/employees', (req, res) => {
     const employee = req.body || {};
     const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
     const rawPassword = String(employee.password || defaultPwd || '').trim();
     const hashedPassword = rawPassword ? hashPassword(rawPassword) : '';
-    const employeeToSave = {
-      ...employee,
-      office2: employee.office2 || '',
-      password: hashedPassword
-    };
 
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']);
-        if (sheet) {
-          await sheet.addRow(employeeToSave);
-          delete cache['employees'];
-        }
-      } catch (error) {
-        console.error('Error saving employee to spreadsheet:', error);
-      }
-    } else {
-      db.employees.push(employeeToSave);
+    try {
+      const id = employee.id ? String(employee.id) : Date.now().toString();
+      upsertRow(
+        'Employees',
+        {
+          id,
+          name: employee.name || '',
+          nip: employee.nip || '',
+          office: employee.office || '',
+          office2: employee.office2 || '',
+          email: employee.email || '',
+          gender: employee.gender || '',
+          cluster: employee.cluster || '',
+          unit: employee.unit || '',
+          password: hashedPassword,
+          photoUrl: employee.photoUrl || '',
+          photoUploadCount: String(employee.photoUploadCount ?? 0),
+        },
+        0
+      );
+      triggerBackgroundSync();
+
+      return res.json({
+        success: true,
+        message: rawPassword
+          ? 'Karyawan berhasil ditambahkan dengan password default dari konfigurasi server.'
+          : 'Karyawan berhasil ditambahkan. Karyawan dapat membuat password melalui menu Daftar.',
+      });
+    } catch (error) {
+      console.error('Error saving employee to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan karyawan.' });
     }
-    res.json({
-      success: true,
-      message: rawPassword
-        ? 'Karyawan berhasil ditambahkan dengan password default dari konfigurasi server.'
-        : 'Karyawan berhasil ditambahkan. Karyawan dapat membuat password melalui menu Daftar.'
-    });
   });
 
-  app.post('/api/employees/bulk', async (req, res) => {
-    const employeesData = req.body; // Array of employee objects
-    
+  app.post('/api/employees/bulk', (req, res) => {
+    const employeesData = req.body;
     if (!Array.isArray(employeesData)) {
       return res.status(400).json({ success: false, message: 'Data harus berupa array' });
     }
 
     const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
-    const preparedEmployees = employeesData.map(emp => {
+    const baseTime = Date.now();
+    const preparedEmployees = employeesData.map((emp: any, idx: number) => {
       const rawPassword = String(emp.password || defaultPwd || '').trim();
       return {
-        ...emp,
+        id: emp.id ? String(emp.id) : String(baseTime + idx),
+        name: emp.name || '',
+        nip: emp.nip || '',
+        office: emp.office || '',
         office2: emp.office2 || '',
-        password: rawPassword ? hashPassword(rawPassword) : ''
+        email: emp.email || '',
+        gender: emp.gender || '',
+        cluster: emp.cluster || '',
+        unit: emp.unit || '',
+        password: rawPassword ? hashPassword(rawPassword) : '',
+        photoUrl: emp.photoUrl || '',
+        photoUploadCount: String(emp.photoUploadCount ?? 0),
       };
     });
 
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']);
-        if (sheet) {
-          await sheet.addRows(preparedEmployees);
-          delete cache['employees'];
-        }
-      } catch (error) {
-        console.error('Error saving bulk employees to spreadsheet:', error);
-        return res.status(500).json({ success: false, message: `Gagal menyimpan data ke spreadsheet: ${error instanceof Error ? error.message : String(error)}` });
-      }
-    } else {
-      db.employees.push(...preparedEmployees);
+    try {
+      upsertMany('Employees', preparedEmployees, 0);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: `${employeesData.length} karyawan berhasil ditambahkan` });
+    } catch (error) {
+      console.error('Error saving bulk employees to SQLite:', error);
+      return res.status(500).json({
+        success: false,
+        message: `Gagal menyimpan data: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
-    res.json({ success: true, message: `${employeesData.length} karyawan berhasil ditambahkan` });
   });
 
-  app.delete('/api/employees/:id', async (req, res) => {
+  app.delete('/api/employees/:id', (req, res) => {
     const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Employees');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => r.get('id') === id);
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['employees'];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting employee from spreadsheet:', error);
-      }
-    } else {
-      db.employees = db.employees.filter(e => e.id !== id);
+    try {
+      deleteRowByPk('Employees', id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Karyawan berhasil dihapus' });
+    } catch (error) {
+      console.error('Error deleting employee from SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus karyawan' });
     }
-    res.json({ success: true, message: 'Karyawan berhasil dihapus' });
   });
 
-  app.post('/api/employees/photo', async (req, res) => {
+  app.post('/api/employees/photo', (req, res) => {
     const { nip, photoUrl } = req.body;
-    
     if (!nip || !photoUrl) {
       return res.status(400).json({ success: false, message: 'Data tidak lengkap' });
     }
 
-    if (doc) {
-      try {
-        const sheet = await getSheet('Employees');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const empRow = rows.find(r => String(r.get('nip')) === String(nip));
-          
-          if (empRow) {
-            const currentCount = empRow.get('photoUploadCount') ? parseInt(empRow.get('photoUploadCount'), 10) : 0;
-            if (currentCount >= 5) {
-              return res.status(400).json({ success: false, message: 'Batas unggah foto telah mencapai maksimal (5 kali).' });
-            }
-            
-            empRow.set('photoUrl', photoUrl);
-            empRow.set('photoUploadCount', String(currentCount + 1));
-            await empRow.save();
-            delete cache['employees'];
-            
-            return res.json({ 
-              success: true, 
-              message: `Foto berhasil disimpan. Sisa kesempatan: ${4 - currentCount} kali.`, 
-              photoUrl, 
-              photoUploadCount: currentCount + 1 
-            });
-          } else {
-            return res.status(404).json({ success: false, message: 'Karyawan tidak ditemukan' });
-          }
-        }
-      } catch (error) {
-        console.error('Error updating profile photo:', error);
-        return res.status(500).json({ success: false, message: 'Terjadi kesalahan sistem saat menyimpan foto.' });
+    try {
+      const empRow = findRowBy('Employees', 'nip', String(nip));
+      if (!empRow) {
+        return res.status(404).json({ success: false, message: 'Karyawan tidak ditemukan' });
       }
-    }
-    
-    // For mock DB
-    const emp = db.employees.find((e: any) => e.nip === nip) as any;
-    if (emp) {
-      const currentCount = emp.photoUploadCount || 0;
+
+      const currentCount = empRow.photoUploadCount ? parseInt(empRow.photoUploadCount, 10) : 0;
       if (currentCount >= 5) {
-         return res.status(400).json({ success: false, message: 'Batas unggah foto telah mencapai maksimal (5 kali).' });
+        return res.status(400).json({
+          success: false,
+          message: 'Batas unggah foto telah mencapai maksimal (5 kali).',
+        });
       }
-      emp.photoUrl = photoUrl;
-      emp.photoUploadCount = currentCount + 1;
-      return res.json({ 
-        success: true, 
-        message: `Foto berhasil disimpan. Sisa kesempatan: ${4 - currentCount} kali.`, 
-        photoUrl, 
-        photoUploadCount: currentCount + 1 
+
+      const nextCount = currentCount + 1;
+      updateRowFields('Employees', empRow.id, { photoUrl, photoUploadCount: String(nextCount) }, 0);
+      triggerBackgroundSync();
+
+      return res.json({
+        success: true,
+        message: `Foto berhasil disimpan. Sisa kesempatan: ${4 - currentCount} kali.`,
+        photoUrl,
+        photoUploadCount: nextCount,
       });
+    } catch (error) {
+      console.error('Error updating profile photo:', error);
+      return res.status(500).json({ success: false, message: 'Terjadi kesalahan sistem saat menyimpan foto.' });
     }
-    
-    res.status(404).json({ success: false, message: 'Karyawan tidak ditemukan' });
   });
 
   // --- Admins API ---
-  app.get('/api/admins', async (req, res) => {
-    if (doc) {
-      try {
-        const admins = await getCachedData('admins', async () => {
-          const sheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              name: row.get('name'),
-              nip: row.get('nip'),
-              email: row.get('email'),
-              phone: row.get('phone'),
-              group: row.get('group'),
-              isActive: String(row.get('isActive')).toLowerCase() === 'true',
-              access: row.get('access') ? JSON.parse(row.get('access')) : []
-            }));
-          }
-          return [];
-        });
-        return res.json(admins);
-      } catch (error) {
-        console.error('Error fetching admins from spreadsheet:', error);
-      }
+  app.get('/api/admins', (_req, res) => {
+    try {
+      const admins = getAllRows('Admins').map((row) => ({
+        id: row.id,
+        name: row.name,
+        nip: row.nip,
+        email: row.email,
+        phone: row.phone,
+        group: row.group,
+        isActive: String(row.isActive).toLowerCase() === 'true',
+        access: safeParseJson<string[]>(row.access, []),
+      }));
+      return res.json(admins);
+    } catch (error) {
+      console.error('Error fetching admins from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json(db.admins.map(({ password: _pwd, ...rest }: any) => rest));
   });
 
-  app.post('/api/admins', async (req, res) => {
+  app.post('/api/admins', (req, res) => {
     const admin = req.body || {};
     const hashedPassword = admin.password ? hashPassword(admin.password) : '';
 
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Admins', ['id', 'name', 'nip', 'email', 'phone', 'group', 'isActive', 'access', 'password']);
-        if (sheet) {
-          await sheet.addRow({
-            ...admin,
-            password: hashedPassword,
-            isActive: Boolean(admin.isActive).toString(),
-            access: JSON.stringify(admin.access || [])
-          });
-          delete cache['admins'];
-        }
-      } catch (error) {
-        console.error('Error saving admin to spreadsheet:', error);
-      }
-    } else {
-      db.admins.push({
-        ...admin,
-        password: hashedPassword,
-        isActive: Boolean(admin.isActive),
-        access: admin.access || []
-      });
+    try {
+      upsertRow(
+        'Admins',
+        {
+          id: admin.id ? String(admin.id) : Date.now().toString(),
+          name: admin.name || '',
+          nip: admin.nip || '',
+          email: admin.email || '',
+          phone: admin.phone || '',
+          group: admin.group || '',
+          isActive: Boolean(admin.isActive).toString(),
+          access: JSON.stringify(admin.access || []),
+          password: hashedPassword,
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Admin berhasil ditambahkan' });
+    } catch (error) {
+      console.error('Error saving admin to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menambahkan admin' });
     }
-    res.json({ success: true, message: 'Admin berhasil ditambahkan' });
   });
 
-  app.delete('/api/admins/:id', async (req, res) => {
+  app.delete('/api/admins/:id', (req, res) => {
     const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Admins');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['admins'];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting admin from spreadsheet:', error);
-      }
-    } else {
-      db.admins = db.admins.filter(a => String(a.id) !== String(id));
+    try {
+      deleteRowByPk('Admins', id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Admin berhasil dihapus' });
+    } catch (error) {
+      console.error('Error deleting admin from SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus admin' });
     }
-    res.json({ success: true, message: 'Admin berhasil dihapus' });
   });
 
-  app.put('/api/admins/:id', async (req, res) => {
+  app.put('/api/admins/:id', (req, res) => {
     const { id } = req.params;
     const admin = req.body || {};
-    if (doc) {
-      try {
-        const sheet = await getSheet('Admins');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToUpdate = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToUpdate) {
-            rowToUpdate.set('name', admin.name);
-            rowToUpdate.set('nip', admin.nip);
-            rowToUpdate.set('email', admin.email);
-            rowToUpdate.set('phone', admin.phone);
-            rowToUpdate.set('group', admin.group);
-            rowToUpdate.set('isActive', Boolean(admin.isActive).toString());
-            rowToUpdate.set('access', JSON.stringify(admin.access || []));
-            if (admin.password) rowToUpdate.set('password', hashPassword(admin.password));
-            await rowToUpdate.save();
-            delete cache['admins'];
-          }
-        }
-      } catch (error) {
-        console.error('Error updating admin in spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal memperbarui admin di spreadsheet' });
-      }
-    } else {
-      const idx = db.admins.findIndex(a => String(a.id) === String(id));
-      if (idx !== -1) {
-        db.admins[idx] = {
-          ...db.admins[idx],
-          ...admin,
-          password: admin.password ? hashPassword(admin.password) : db.admins[idx].password
+
+    try {
+      const existing = getRowByPk('Admins', id);
+      if (existing) {
+        const fields: Record<string, unknown> = {
+          name: admin.name,
+          nip: admin.nip,
+          email: admin.email,
+          phone: admin.phone,
+          group: admin.group,
+          isActive: Boolean(admin.isActive).toString(),
+          access: JSON.stringify(admin.access || []),
         };
+        if (admin.password) {
+          fields.password = hashPassword(admin.password);
+        }
+        updateRowFields('Admins', id, fields, 0);
+        triggerBackgroundSync();
       }
+      return res.json({ success: true, message: 'Admin berhasil diperbarui' });
+    } catch (error) {
+      console.error('Error updating admin in SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal memperbarui admin' });
     }
-    res.json({ success: true, message: 'Admin berhasil diperbarui' });
   });
 
   // --- Auth API ---
-  app.post('/api/login', async (req, res) => {
+  app.post('/api/login', (req, res) => {
     const nip = String(req.body.nip || '').trim();
     const password = String(req.body.password || '').trim();
 
@@ -748,144 +590,65 @@ async function startServer() {
     }
 
     let user: any = null;
-    let adminNipFoundInSheet = false;
+    let adminNipFound = false;
 
-    if (doc) {
-      try {
-        // Check Admins first
-        const adminSheet = await getSheet('Admins');
-        if (adminSheet) {
-          const rows = await adminSheet.getRows();
-          const matchedNipAdmin = rows.find(r => String(r.get('nip') || '').trim() === nip);
-          if (matchedNipAdmin) {
-            adminNipFoundInSheet = true;
-            if (
-              String(matchedNipAdmin.get('isActive')).trim().toLowerCase() === 'true' &&
-              verifyPassword(password, matchedNipAdmin.get('password'))
-            ) {
-              let access = [];
-              try {
-                access = JSON.parse(matchedNipAdmin.get('access'));
-              } catch (e) {}
-              user = {
-                id: matchedNipAdmin.get('id'),
-                nip: String(matchedNipAdmin.get('nip') || '').trim(),
-                name: matchedNipAdmin.get('name'),
-                role: 'admin',
-                group: matchedNipAdmin.get('group'),
-                access
-              };
-            }
-          }
+    try {
+      // Check Admins first
+      const adminRow = findRowBy('Admins', 'nip', nip);
+      if (adminRow) {
+        adminNipFound = true;
+        if (
+          String(adminRow.isActive).trim().toLowerCase() === 'true' &&
+          verifyPassword(password, adminRow.password)
+        ) {
+          user = {
+            id: adminRow.id,
+            nip: String(adminRow.nip || '').trim(),
+            name: adminRow.name,
+            role: 'admin',
+            group: adminRow.group,
+            access: safeParseJson<string[]>(adminRow.access, []),
+          };
         }
+      }
 
-        // If not admin, check Users
-        if (!user) {
-          const userSheet = await getSheet('Users');
-          if (userSheet) {
-            const rows = await userSheet.getRows();
-            const row = rows.find(r =>
-              String(r.get('nip') || '').trim() === nip &&
-              verifyPassword(password, r.get('password'))
-            );
-            if (row) {
-              user = {
-                id: row.get('id'),
-                nip: String(row.get('nip') || '').trim(),
-                name: row.get('name'),
-                role: row.get('role'),
-                office: row.get('office'),
-                office2: row.get('office2'),
-                unit: row.get('unit') || ''
-              };
-            }
-          }
+      // Check Users
+      if (!user) {
+        const userRow = findRowBy('Users', 'nip', nip);
+        if (userRow && verifyPassword(password, userRow.password)) {
+          user = {
+            id: userRow.id,
+            nip: String(userRow.nip || '').trim(),
+            name: userRow.name,
+            role: userRow.role || 'user',
+            office: userRow.office,
+            office2: userRow.office2,
+            unit: userRow.unit || '',
+          };
         }
+      }
 
-        // Also allow Employees added with DEFAULT_EMPLOYEE_PASSWORD to log in directly
-        if (!user) {
-          const empSheet = await getSheet('Employees');
-          if (empSheet) {
-            const rows = await empSheet.getRows();
-            const row = rows.find(r =>
-              String(r.get('nip') || '').trim() === nip &&
-              verifyPassword(password, r.get('password'))
-            );
-            if (row) {
-              user = {
-                id: row.get('id'),
-                nip: String(row.get('nip') || '').trim(),
-                name: row.get('name'),
-                role: 'user',
-                office: row.get('office'),
-                office2: row.get('office2'),
-                unit: row.get('unit') || ''
-              };
-            }
-          }
+      // Also allow Employees added with DEFAULT_EMPLOYEE_PASSWORD to log in directly
+      if (!user) {
+        const empRow = findRowBy('Employees', 'nip', nip);
+        if (empRow && verifyPassword(password, empRow.password)) {
+          user = {
+            id: empRow.id,
+            nip: String(empRow.nip || '').trim(),
+            name: empRow.name,
+            role: 'user',
+            office: empRow.office,
+            office2: empRow.office2,
+            unit: empRow.unit || '',
+          };
         }
-      } catch (error) {
-        console.error('Error logging in from spreadsheet:', error);
       }
+    } catch (error) {
+      console.error('Error logging in from SQLite:', error);
     }
 
-    // In-memory DB fallback
-    if (!user) {
-      const memAdmin = db.admins.find(a =>
-        String(a.nip || '').trim() === nip &&
-        a.isActive &&
-        verifyPassword(password, a.password)
-      );
-      if (memAdmin) {
-        user = {
-          id: memAdmin.id,
-          nip: memAdmin.nip,
-          name: memAdmin.name,
-          role: 'admin',
-          group: memAdmin.group,
-          access: memAdmin.access || []
-        };
-      }
-    }
-
-    if (!user) {
-      const memUser = db.users.find(u =>
-        String(u.nip || '').trim() === nip &&
-        verifyPassword(password, u.password)
-      );
-      if (memUser) {
-        user = {
-          id: memUser.id,
-          nip: memUser.nip,
-          name: memUser.name,
-          role: memUser.role || 'user',
-          office: memUser.office,
-          office2: memUser.office2 || '',
-          unit: memUser.unit || ''
-        };
-      }
-    }
-
-    if (!user) {
-      const memEmp = db.employees.find((e: any) =>
-        String(e.nip || '').trim() === nip &&
-        verifyPassword(password, e.password)
-      );
-      if (memEmp) {
-        user = {
-          id: memEmp.id,
-          nip: memEmp.nip,
-          name: memEmp.name,
-          role: 'user',
-          office: memEmp.office,
-          office2: memEmp.office2 || '',
-          unit: memEmp.unit || ''
-        };
-      }
-    }
-
-    // Direct env admin fallback if not overridden in Admins sheet
-    if (!user && !adminNipFoundInSheet) {
+    // Direct env admin fallback if not overridden in Admins table
+    if (!user && !adminNipFound) {
       const envAdmin = getEnvInitialAdmin();
       if (envAdmin && envAdmin.nip === nip && verifyPassword(password, envAdmin.password)) {
         user = {
@@ -894,7 +657,7 @@ async function startServer() {
           name: envAdmin.name,
           role: 'admin',
           group: envAdmin.group,
-          access: envAdmin.access
+          access: envAdmin.access,
         };
       }
     }
@@ -902,280 +665,163 @@ async function startServer() {
     if (user) {
       if (user.role !== 'admin') {
         const deviceId = req.body.deviceId;
-        if (deviceId && doc) {
+        if (deviceId) {
           try {
-            const deviceSheet = await getOrCreateSheet('DeviceBindings', ['nip', 'deviceId']);
-            if (deviceSheet) {
-              const rows = await deviceSheet.getRows();
-              const existingDeviceRow = rows.find(r => r.get('deviceId') === deviceId);
-              if (existingDeviceRow && existingDeviceRow.get('nip') !== nip) {
-                return res.status(403).json({ success: false, message: 'Perangkat ini sudah digunakan oleh akun lain. Silahkan hubungi Admin untuk mereset perangkat jika fitur ini bermasalah.' });
-              }
+            const existingDeviceRow = findRowBy('DeviceBindings', 'deviceId', String(deviceId));
+            if (existingDeviceRow && existingDeviceRow.nip !== nip) {
+              return res.status(403).json({
+                success: false,
+                message:
+                  'Perangkat ini sudah digunakan oleh akun lain. Silahkan hubungi Admin untuk mereset perangkat jika fitur ini bermasalah.',
+              });
+            }
 
-              const existingNipRow = rows.find(r => r.get('nip') === nip);
-              if (existingNipRow && existingNipRow.get('deviceId') !== deviceId) {
-                return res.status(403).json({ success: false, message: 'Akun Anda terdaftar di perangkat lain. Untuk pengguna iOS/iPhone yang baru menginstall ke Layar Utama, layar utama dianggap sebagai perangkat baru. Silahkan minta Admin untuk mereset perangkat Anda di menu Karyawan.' });
-              }
+            const existingNipRow = getRowByPk('DeviceBindings', nip);
+            if (existingNipRow && existingNipRow.deviceId !== String(deviceId)) {
+              return res.status(403).json({
+                success: false,
+                message:
+                  'Akun Anda terdaftar di perangkat lain. Untuk pengguna iOS/iPhone yang baru menginstall ke Layar Utama, layar utama dianggap sebagai perangkat baru. Silahkan minta Admin untuk mereset perangkat Anda di menu Karyawan.',
+              });
+            }
 
-              if (!existingDeviceRow && !existingNipRow) {
-                await deviceSheet.addRow({ nip, deviceId });
-              }
+            if (!existingDeviceRow && !existingNipRow) {
+              upsertRow('DeviceBindings', { nip, deviceId: String(deviceId) }, 0);
+              triggerBackgroundSync();
             }
           } catch (error) {
             console.error('Error verifying device binding:', error);
           }
         }
       }
-      res.json({ success: true, user });
-    } else {
-      res.status(401).json({ success: false, message: 'NIP atau Password salah' });
+      return res.json({ success: true, user });
     }
+
+    return res.status(401).json({ success: false, message: 'NIP atau Password salah' });
   });
 
-  app.post('/api/change-password', async (req, res) => {
+  app.post('/api/change-password', (req, res) => {
     const { id, role, oldPassword, newPassword } = req.body;
-    
     if (!id || !role || !oldPassword || !newPassword) {
       return res.status(400).json({ success: false, message: 'Data tidak lengkap' });
     }
 
     const hashedNewPassword = hashPassword(newPassword);
     let passwordUpdated = false;
-    if (doc) {
-      try {
-        const sheetName = role === 'admin' ? 'Admins' : 'Users';
-        const sheet = await getSheet(sheetName);
-        let userNip = null;
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const userRow = rows.find(r => String(r.get('id')) === String(id) && verifyPassword(oldPassword, r.get('password')));
-          
-          if (userRow) {
-            userRow.set('password', hashedNewPassword);
-            await userRow.save();
-            passwordUpdated = true;
-            userNip = userRow.get('nip'); // Capture NIP to sync with Employees
-            
-            // Sync with employees sheet
-            if (role !== 'admin' && userNip) {
-              const empSheet = await getSheet('Employees');
-              if (empSheet) {
-                const empRows = await empSheet.getRows();
-                const empRow = empRows.find(r => r.get('nip') === userNip);
-                if (empRow) {
-                  empRow.set('password', hashedNewPassword);
-                  await empRow.save();
-                }
-              }
-            }
-          } else if (role !== 'admin') {
-            // Check Employees sheet directly if user logged in via Employees fallback
-            const empSheet = await getSheet('Employees');
-            if (empSheet) {
-              const empRows = await empSheet.getRows();
-              const empRow = empRows.find(r => String(r.get('id')) === String(id) && verifyPassword(oldPassword, r.get('password')));
-              if (empRow) {
-                empRow.set('password', hashedNewPassword);
-                await empRow.save();
-                passwordUpdated = true;
-              }
-            }
-          }
-        }
-        if (!passwordUpdated) {
-          return res.status(400).json({ success: false, message: 'Password lama salah' });
-        }
-      } catch (error) {
-        console.error('Error changing password:', error);
-        return res.status(500).json({ success: false, message: 'Terjadi kesalahan sistem' });
-      }
-    }
 
-    if (!passwordUpdated) {
-      const targetList = role === 'admin' ? db.admins : db.users;
-      const user = targetList.find(u => String(u.id) === String(id));
-      if (user) {
-        if (verifyPassword(oldPassword, user.password)) {
-          user.password = hashedNewPassword;
-          passwordUpdated = true;
-          if (role !== 'admin' && user.nip) {
-            const emp = db.employees.find(e => e.nip === user.nip);
-            if (emp) {
-              (emp as any).password = hashedNewPassword;
-            }
+    try {
+      const table: TableName = role === 'admin' ? 'Admins' : 'Users';
+      const userRow = getRowByPk(table, String(id));
+
+      if (userRow && verifyPassword(oldPassword, userRow.password)) {
+        updateRowFields(table, userRow.id, { password: hashedNewPassword }, 0);
+        passwordUpdated = true;
+
+        if (role !== 'admin' && userRow.nip) {
+          const empRow = findRowBy('Employees', 'nip', userRow.nip);
+          if (empRow) {
+            updateRowFields('Employees', empRow.id, { password: hashedNewPassword }, 0);
           }
-        } else {
-          return res.status(400).json({ success: false, message: 'Password lama salah' });
         }
       } else if (role !== 'admin') {
-        const emp = db.employees.find(e => String(e.id) === String(id));
-        if (emp && verifyPassword(oldPassword, emp.password)) {
-          emp.password = hashedNewPassword;
+        const empRow = getRowByPk('Employees', String(id));
+        if (empRow && verifyPassword(oldPassword, empRow.password)) {
+          updateRowFields('Employees', empRow.id, { password: hashedNewPassword }, 0);
           passwordUpdated = true;
-        } else {
-          return res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan' });
         }
-      } else {
-        return res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan' });
       }
-    }
 
-    res.json({ success: true, message: 'Password berhasil diubah' });
+      if (!passwordUpdated) {
+        return res.status(400).json({ success: false, message: 'Password lama salah' });
+      }
+
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Password berhasil diubah' });
+    } catch (error) {
+      console.error('Error changing password:', error);
+      return res.status(500).json({ success: false, message: 'Terjadi kesalahan sistem' });
+    }
   });
 
   // --- API to Reset Device Binding ---
-  app.delete('/api/device-bindings/:nip', async (req, res) => {
+  app.delete('/api/device-bindings/:nip', (req, res) => {
     const { nip } = req.params;
-    if (doc) {
-      try {
-        const deviceSheet = await getSheet('DeviceBindings');
-        if (deviceSheet) {
-          const rows = await deviceSheet.getRows();
-          const existingNipRow = rows.find(r => r.get('nip') === nip);
-          if (existingNipRow) {
-            await existingNipRow.delete();
-            return res.json({ success: true, message: 'Binding perangkat berhasil dihapus.' });
-          } else {
-            return res.status(404).json({ success: false, message: 'Binding perangkat tidak ditemukan.' });
-          }
-        }
-      } catch (error) {
-        console.error('Error resetting device binding:', error);
-        return res.status(500).json({ success: false, message: 'Terjadi kesalahan pada server.' });
+    try {
+      const deleted = deleteRowByPk('DeviceBindings', nip, true);
+      if (deleted) {
+        triggerBackgroundSync();
+        return res.json({ success: true, message: 'Binding perangkat berhasil dihapus.' });
       }
+      return res.status(404).json({ success: false, message: 'Binding perangkat tidak ditemukan.' });
+    } catch (error) {
+      console.error('Error resetting device binding:', error);
+      return res.status(500).json({ success: false, message: 'Terjadi kesalahan pada server.' });
     }
-    return res.status(500).json({ success: false, message: 'Spreadsheet tidak terkonfigurasi.' });
   });
 
-  app.post('/api/register', async (req, res) => {
+  app.post('/api/register', (req, res) => {
     const { nip, name, email, password, gender, cluster, unit, desa, office2 } = req.body;
-    
-    // 1. Validate NIP against Employees data
-    let isValidEmployee = false;
-    if (doc) {
-      try {
-        const empSheet = await getSheet('Employees');
-        if (empSheet) {
-          const rows = await empSheet.getRows();
-          isValidEmployee = rows.some(r => String(r.get('nip')) === String(nip));
-        }
-      } catch (error) {
-        console.error('Error validating employee NIP:', error);
-      }
-    }
-    
-    if (!isValidEmployee) {
-      isValidEmployee = db.employees.some(e => e.nip === nip);
-    }
 
+    // 1. Validate NIP against Employees data
+    const isValidEmployee = Boolean(findRowBy('Employees', 'nip', String(nip || '')));
     if (!isValidEmployee) {
       return res.status(400).json({ success: false, message: 'NIP tidak terdaftar sebagai karyawan. Hubungi Admin.' });
     }
 
     // 2. Check if user already exists
-    let userExists = false;
-    if (doc) {
-      try {
-        const userSheet = await getOrCreateSheet('Users', ['id', 'nip', 'name', 'email', 'role', 'password', 'gender', 'cluster', 'unit', 'office', 'office2']);
-        if (userSheet) {
-          const rows = await userSheet.getRows();
-          userExists = rows.some(r => String(r.get('nip')) === String(nip));
-        }
-      } catch (error) {
-        console.error('Error checking existing user:', error);
-      }
-    } else {
-      userExists = db.users.some(u => u.nip === nip);
-    }
-
+    const userExists = Boolean(findRowBy('Users', 'nip', String(nip || '')));
     if (userExists) {
       return res.status(400).json({ success: false, message: 'NIP sudah terdaftar sebagai user' });
     }
 
-    const newUser = {
-      id: Date.now().toString(),
-      nip,
-      name,
-      email,
-      role: 'user',
-      password: hashPassword(password),
-      gender,
-      cluster,
-      unit,
-      office: desa,
-      office2: office2 || ''
-    };
-
-    // Save to Google Spreadsheet if configured
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Users', ['id', 'nip', 'name', 'email', 'role', 'password', 'gender', 'cluster', 'unit', 'office', 'office2']);
-        if (sheet) {
-          await sheet.addRow(newUser);
-        }
-      } catch (error) {
-        console.error('Error saving user to spreadsheet:', error);
-      }
-    } else {
-      db.users.push(newUser as any);
+    try {
+      upsertRow(
+        'Users',
+        {
+          id: Date.now().toString(),
+          nip: String(nip || '').trim(),
+          name: name || '',
+          email: email || '',
+          role: 'user',
+          password: hashPassword(password),
+          gender: gender || '',
+          cluster: cluster || '',
+          unit: unit || '',
+          office: desa || '',
+          office2: office2 || '',
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Pendaftaran berhasil' });
+    } catch (error) {
+      console.error('Error saving user to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal mendaftarkan user' });
     }
-
-    res.json({ success: true, message: 'Pendaftaran berhasil' });
   });
 
-  app.get('/api/time', (req, res) => {
-    // Return server time for client synchronization
-    // Use Asia/Jakarta explicitly if needed, but returning timestamp is enough
+  app.get('/api/time', (_req, res) => {
     res.json({ timestamp: Date.now() });
   });
 
   // --- Attendance API ---
-  app.get('/api/attendance', async (req, res) => {
-        const { startDate, endDate } = req.query;
-    
+  app.get('/api/attendance', (req, res) => {
+    const { startDate, endDate } = req.query;
+
     let allAttendance: any[] = [];
-    if (doc) {
-      try {
-        allAttendance = await getCachedData('attendance', async () => {
-          const sheet = await getOrCreateSheet('Attendance', ['id', 'nip', 'name', 'date', 'time', 'type', 'location', 'status', 'photoUrl', 'shift']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              nip: row.get('nip'),
-              name: row.get('name'),
-              date: row.get('date'),
-              time: row.get('time'),
-              type: row.get('type'),
-              location: (() => {
-                try { return JSON.parse(row.get('location')); }
-                catch (e) { return row.get('location'); }
-              })(),
-              status: row.get('status'),
-              photoUrl: row.get('photoUrl') && row.get('photoUrl').startsWith('data:') 
-                ? `/api/attendance/${row.get('id')}/photo`
-                : (row.get('photoUrl') || ''),
-              shift: row.get('shift')
-            }));
-          }
-          return [];
-        });
-      } catch (error) {
-        console.error('Error fetching attendance from spreadsheet:', error);
-      }
-    } else {
-      allAttendance = db.attendance.map((a: any) => ({
-        ...a,
-        photoUrl: a.photoUrl && typeof a.photoUrl === 'string' && a.photoUrl.startsWith('data:')
-          ? `/api/attendance/${a.id}/photo`
-          : (a.photoUrl || '')
-      }));
+    try {
+      allAttendance = getAllRows('Attendance').map(mapAttendanceRow);
+    } catch (error) {
+      console.error('Error fetching attendance from SQLite:', error);
     }
 
     const filterByDateRange = (start: string, end: string) => {
-      return allAttendance.filter(a => {
+      return allAttendance.filter((a) => {
         const aStart = a.date;
-        const aEnd = (a.location && typeof a.location === 'object' && a.location.endDate) ? a.location.endDate : a.date;
+        const aEnd =
+          a.location && typeof a.location === 'object' && a.location.endDate
+            ? a.location.endDate
+            : a.date;
         return aStart <= end && aEnd >= start;
       });
     };
@@ -1184,11 +830,10 @@ async function startServer() {
     if (startDate && endDate) {
       filteredAttendance = filterByDateRange(startDate as string, endDate as string);
     } else {
-      // Default to last month and current month if no range given 
       const today = new Date();
       const prevMonthObj = new Date(today.getFullYear(), today.getMonth() - 1, 1);
       const firstDay = `${prevMonthObj.getFullYear()}-${String(prevMonthObj.getMonth() + 1).padStart(2, '0')}-01`;
-      
+
       const nextMonthObj = new Date(today.getFullYear(), today.getMonth() + 1, 0);
       const nextMonthEnd = `${nextMonthObj.getFullYear()}-${String(nextMonthObj.getMonth() + 1).padStart(2, '0')}-${String(nextMonthObj.getDate()).padStart(2, '0')}`;
       filteredAttendance = filterByDateRange(firstDay, nextMonthEnd);
@@ -1197,192 +842,179 @@ async function startServer() {
     return res.json(filteredAttendance);
   });
 
-
-  app.get('/api/attendance/:id/photo', async (req, res) => {
+  app.get('/api/attendance/:id/photo', (req, res) => {
     try {
-      let photoUrl = '';
-      if (doc) {
-        const sheet = await getOrCreateSheet('Attendance', ['id', 'nip', 'name', 'date', 'time', 'type', 'location', 'status', 'photoUrl', 'shift']);
-        if (!sheet) return res.status(500).send('Database unavailable');
-        
-        const rows = await sheet.getRows();
-        const targetRow = rows.find(row => String(row.get('id')) === String(req.params.id));
-        if (!targetRow) return res.status(404).send('Not found');
-        photoUrl = targetRow.get('photoUrl') || '';
-      } else {
-        const target = db.attendance.find((a: any) => String(a.id) === String(req.params.id));
-        if (!target) return res.status(404).send('Not found');
-        photoUrl = target.photoUrl || '';
-      }
+      const targetRow = getRowByPk('Attendance', req.params.id);
+      if (!targetRow) return res.status(404).send('Not found');
 
+      const photoUrl = targetRow.photoUrl || '';
       if (!photoUrl || !photoUrl.startsWith('data:')) {
         return res.status(404).send('No attachment for this record');
       }
-      
+
       const matches = photoUrl.match(/^data:([^;]+);base64,(.+)$/);
       if (!matches || matches.length !== 3) {
-         return res.status(400).send('Invalid attachment data');
+        return res.status(400).send('Invalid attachment data');
       }
-      
+
       const mimeType = matches[1];
       const buffer = Buffer.from(matches[2], 'base64');
-      
+
       res.set('Content-Type', mimeType);
-      res.send(buffer);
+      return res.send(buffer);
     } catch (e) {
       console.error(e);
-      res.status(500).send('Internal error');
+      return res.status(500).send('Internal error');
     }
   });
 
-  app.post('/api/attendance', async (req, res) => {
-    const attendanceData = req.body;
-    // attendanceData: { nip, name, date, time, type, location, status, photoUrl }
-    
+  app.post('/api/attendance', (req, res) => {
+    const attendanceData = req.body || {};
+
     // Prevent overriding timezone from client. Enforce Server Time (Asia/Jakarta)
     if (attendanceData.type === 'in' || attendanceData.type === 'out') {
       const now = new Date();
-      
-      const timeFormatter = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false });
-      let serverTimeStr = timeFormatter.format(now).replace('.', ':');
+
+      const timeFormatter = new Intl.DateTimeFormat('id-ID', {
+        timeZone: 'Asia/Jakarta',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const serverTimeStr = timeFormatter.format(now).replace('.', ':');
       attendanceData.time = serverTimeStr;
 
       if (attendanceData.type === 'in') {
-        const dateFormatter = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' });
+        const dateFormatter = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Jakarta',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        });
         const parts = dateFormatter.formatToParts(now);
-        const year = parts.find(p => p.type === 'year')?.value;
-        const month = parts.find(p => p.type === 'month')?.value;
-        const day = parts.find(p => p.type === 'day')?.value;
+        const year = parts.find((p) => p.type === 'year')?.value;
+        const month = parts.find((p) => p.type === 'month')?.value;
+        const day = parts.find((p) => p.type === 'day')?.value;
         attendanceData.date = `${year}-${month}-${day}`;
       }
     }
 
     const newId = Date.now().toString();
 
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Attendance', ['id', 'nip', 'name', 'date', 'time', 'type', 'location', 'status', 'photoUrl', 'shift']);
-        if (sheet) {
-          // Google Sheets cell limit is 50,000 characters.
-          // Base64 images can easily exceed this.
-          let photoUrlToSave = attendanceData.photoUrl || '';
-          if (photoUrlToSave.length > 49000) {
-             // If it's too large, we can't save the full image in a single cell.
-             // Ideally, save to cloud storage and store URL. For now, truncate or store a placeholder.
-             photoUrlToSave = 'Image too large to save in spreadsheet';
-             console.warn('Attendance photoUrl exceeded 50000 characters, replacing with placeholder.');
-          }
+    try {
+      // Full photoUrl is safely stored in SQLite; background sync sanitizes >49k chars for Google Sheets
+      upsertRow(
+        'Attendance',
+        {
+          id: newId,
+          nip: attendanceData.nip || '',
+          name: attendanceData.name || '',
+          date: attendanceData.date || '',
+          time: attendanceData.time || '',
+          type: attendanceData.type || '',
+          location:
+            typeof attendanceData.location === 'object'
+              ? JSON.stringify(attendanceData.location)
+              : (attendanceData.location || ''),
+          status: attendanceData.status || '',
+          photoUrl: attendanceData.photoUrl || '',
+          shift: attendanceData.shift || '',
+        },
+        0
+      );
 
-          await sheet.addRow({
-            id: newId,
-            ...attendanceData,
-            photoUrl: photoUrlToSave,
-            location: typeof attendanceData.location === 'object' ? JSON.stringify(attendanceData.location) : attendanceData.location
-          });
-          delete cache['attendance'];
-        }
-      } catch (error) {
-        console.error('Error saving attendance to spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menyimpan absensi ke spreadsheet. Mungkin ukuran foto terlalu besar.' });
-      }
-    } else {
-      db.attendance.push({ id: newId, ...attendanceData } as any);
+      // Respond immediately without waiting for Google Sheets API
+      res.json({ success: true, id: newId, message: 'Absensi berhasil dicatat' });
+
+      // Asynchronous non-blocking backup sync to Google Sheets
+      triggerBackgroundSync();
+    } catch (error) {
+      console.error('Error saving attendance to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan absensi.' });
     }
-
-    res.json({ success: true, id: newId, message: 'Absensi berhasil dicatat' });
   });
 
-  app.post('/api/attendance/bulk', async (req, res) => {
+  app.post('/api/attendance/bulk', (req, res) => {
     const { records } = req.body;
     if (!Array.isArray(records) || records.length === 0) {
       return res.json({ success: true, message: 'No records to add' });
     }
-    
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Attendance', ['id', 'nip', 'name', 'date', 'time', 'type', 'location', 'status', 'photoUrl', 'shift']);
-        if (sheet) {
-          const rowsToAdd = records.map((attendanceData: any, index: number) => ({
-            id: (Date.now() + index).toString(),
-            ...attendanceData,
-            photoUrl: attendanceData.photoUrl || '',
-            location: typeof attendanceData.location === 'object' ? JSON.stringify(attendanceData.location) : attendanceData.location
-          }));
-          await sheet.addRows(rowsToAdd);
-          delete cache['attendance'];
-        }
-      } catch (error) {
-        console.error('Error saving bulk attendance:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menyimpan bulk absensi.' });
-      }
-    } else {
-      records.forEach((rec: any, i: number) => {
-        db.attendance.push({ id: (Date.now() + i).toString(), ...rec } as any);
-      });
-    }
-
-    res.json({ success: true, message: 'Bulk absensi berhasil dicatat' });
-  });
-
-  app.post('/api/attendance/auto-checkout-check', async (req, res) => {
-    if (!doc) return res.json({ success: true, fixedCount: 0 });
 
     try {
-      // Get necessary data
-      const [attSheet, empSheet, shiftSheet] = await Promise.all([
-        getOrCreateSheet('Attendance', ['id', 'nip', 'name', 'date', 'time', 'type', 'location', 'status', 'photoUrl', 'shift']),
-        getOrCreateSheet('Employees', ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount']),
-        getOrCreateSheet('Shifts', ['id', 'name', 'startTime', 'endTime', 'fridayEndTime', 'saturdayEndTime', 'checkInBeforeMinutes', 'checkInAfterMinutes', 'checkOutBeforeMinutes', 'checkOutAfterMinutes', 'crossesMidnight', 'isActive', 'unit', 'isOffSunday', 'isOffHoliday'])
-      ]);
-
-      if (!attSheet || !empSheet || !shiftSheet) return res.json({ success: false });
-
-      const [attRows, empRows, shiftRows] = await Promise.all([
-        attSheet.getRows(),
-        empSheet.getRows(),
-        shiftSheet.getRows()
-      ]);
-
-      const attendance = attRows.map(r => ({
-        nip: r.get('nip'), name: r.get('name'), date: r.get('date'),
-        time: r.get('time'), type: r.get('type'), location: r.get('location'),
-        status: r.get('status'), shift: r.get('shift') || ''
+      const baseTime = Date.now();
+      const rowsToAdd = records.map((attendanceData: any, index: number) => ({
+        id: attendanceData.id ? String(attendanceData.id) : String(baseTime + index),
+        nip: attendanceData.nip || '',
+        name: attendanceData.name || '',
+        date: attendanceData.date || '',
+        time: attendanceData.time || '',
+        type: attendanceData.type || '',
+        location:
+          typeof attendanceData.location === 'object'
+            ? JSON.stringify(attendanceData.location)
+            : (attendanceData.location || ''),
+        status: attendanceData.status || '',
+        photoUrl: attendanceData.photoUrl || '',
+        shift: attendanceData.shift || '',
       }));
 
-      const employees = empRows.map(r => ({ nip: r.get('nip'), unit: r.get('unit') }));
-      const shifts = shiftRows.map(r => ({
-        name: r.get('name'), startTime: r.get('startTime'), endTime: r.get('endTime'),
-        fridayEndTime: r.get('fridayEndTime') || '', saturdayEndTime: r.get('saturdayEndTime') || '',
-        checkOutAfterMinutes: parseInt(r.get('checkOutAfterMinutes') || '120'),
-        crossesMidnight: String(r.get('crossesMidnight')).toLowerCase() === 'true',
-        isActive: String(r.get('isActive')).toLowerCase() === 'true',
-        unit: r.get('unit') || ''
+      upsertMany('Attendance', rowsToAdd, 0);
+      res.json({ success: true, message: 'Bulk absensi berhasil dicatat' });
+      triggerBackgroundSync();
+    } catch (error) {
+      console.error('Error saving bulk attendance:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan bulk absensi.' });
+    }
+  });
+
+  app.post('/api/attendance/auto-checkout-check', (_req, res) => {
+    try {
+      const attendance = getAllRows('Attendance').map((r) => ({
+        nip: r.nip,
+        name: r.name,
+        date: r.date,
+        time: r.time,
+        type: r.type,
+        location: r.location,
+        status: r.status,
+        shift: r.shift || '',
       }));
 
-      // Find 'in' records without 'out' records
-      const inRecords = attendance.filter(a => a.type === 'in');
-      const outRecords = attendance.filter(a => a.type === 'out');
+      const employees = getAllRows('Employees').map((r) => ({ nip: r.nip, unit: r.unit }));
+      const shifts = getAllRows('Shifts').map((r) => ({
+        name: r.name,
+        startTime: r.startTime,
+        endTime: r.endTime,
+        fridayEndTime: r.fridayEndTime || '',
+        saturdayEndTime: r.saturdayEndTime || '',
+        checkOutAfterMinutes: parseInt(r.checkOutAfterMinutes || '120', 10),
+        crossesMidnight: String(r.crossesMidnight).toLowerCase() === 'true',
+        isActive: String(r.isActive).toLowerCase() === 'true',
+        unit: r.unit || '',
+      }));
+
+      const inRecords = attendance.filter((a) => a.type === 'in');
+      const outRecords = attendance.filter((a) => a.type === 'out');
       const now = new Date();
-      
-      const missingOuts = [];
+      const missingOuts: Record<string, unknown>[] = [];
 
       for (const inRec of inRecords) {
         if (inRec.status === 'Ditolak') continue;
-        if (outRecords.some(o => o.nip === inRec.nip && o.date === inRec.date)) continue;
+        if (outRecords.some((o) => o.nip === inRec.nip && o.date === inRec.date)) continue;
 
-        // Determine this record's shift
-        let targetShift = shifts.find(s => s.name === inRec.shift);
+        let targetShift = shifts.find((s) => s.name === inRec.shift);
         if (!targetShift) {
-          const empUnit = employees.find(e => e.nip === inRec.nip)?.unit || '';
-          const activeShifts = shifts.filter(s => s.isActive);
-          const specificShifts = activeShifts.filter(s => s.unit && s.unit === empUnit);
-          // Simplified fallback: pick first matching shift or first overall
-          targetShift = specificShifts[0] || activeShifts.filter(s => !s.unit || s.unit === 'none' || s.unit === '')[0] || shifts[0];
+          const empUnit = employees.find((e) => e.nip === inRec.nip)?.unit || '';
+          const activeShifts = shifts.filter((s) => s.isActive);
+          const specificShifts = activeShifts.filter((s) => s.unit && s.unit === empUnit);
+          targetShift =
+            specificShifts[0] ||
+            activeShifts.filter((s) => !s.unit || s.unit === 'none' || s.unit === '')[0] ||
+            shifts[0];
         }
 
         if (!targetShift) continue;
 
-        // Determine correct end time based on day of week
         const recDateObj = new Date(inRec.date);
         const isFriday = recDateObj.getDay() === 5;
         const isSaturday = recDateObj.getDay() === 6;
@@ -1392,7 +1024,6 @@ async function startServer() {
 
         if (!endTimeStr) continue;
 
-        // Construct absolute end time limit
         const [endHr, endMin] = endTimeStr.split(':').map(Number);
         const endDateTime = new Date(inRec.date);
         endDateTime.setHours(endHr, endMin, 0, 0);
@@ -1401,10 +1032,8 @@ async function startServer() {
           endDateTime.setDate(endDateTime.getDate() + 1);
         }
 
-        // Add tolerance
         endDateTime.setMinutes(endDateTime.getMinutes() + targetShift.checkOutAfterMinutes);
 
-        // If 'now' is past the maximum allowed checkout time, auto-checkout
         if (now > endDateTime) {
           const autoCheckoutHour = (endHr - 1 + 24) % 24;
           const autoCheckoutTimeStr = `${autoCheckoutHour.toString().padStart(2, '0')}:${endMin.toString().padStart(2, '0')}`;
@@ -1418,150 +1047,92 @@ async function startServer() {
             type: 'out',
             location: inRec.location,
             status: 'Hadir (Pulang Cepat)',
-            photoUrl: '', // Auto checkout has no photo
-            shift: targetShift.name
+            photoUrl: '',
+            shift: targetShift.name,
           });
         }
       }
 
       if (missingOuts.length > 0) {
-        await attSheet.addRows(missingOuts);
-        delete cache['attendance'];
+        upsertMany('Attendance', missingOuts, 0);
+        triggerBackgroundSync();
         return res.json({ success: true, fixedCount: missingOuts.length });
       }
 
       return res.json({ success: true, fixedCount: 0 });
-
     } catch (error) {
       console.error('Error auto-checkout:', error);
       return res.status(500).json({ success: false, message: 'Gagal auto-checkout' });
     }
   });
-  
-  app.put('/api/attendance/:id', async (req, res) => {
+
+  app.put('/api/attendance/:id', (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Attendance');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToUpdate = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToUpdate) {
-            rowToUpdate.set('status', status);
-            await rowToUpdate.save();
-            delete cache['attendance'];
-            return res.json({ success: true, message: 'Status berhasil diperbarui' });
-          } else {
-            return res.status(404).json({ success: false, message: 'Absensi tidak ditemukan' });
-          }
-        }
-      } catch (error) {
-        console.error('Error updating attendance status:', error);
-        return res.status(500).json({ success: false, message: 'Terjadi kesalahan' });
+    try {
+      const updated = updateRowFields('Attendance', id, { status }, 0);
+      if (updated) {
+        triggerBackgroundSync();
+        return res.json({ success: true, message: 'Status berhasil diperbarui' });
       }
+      return res.status(404).json({ success: false, message: 'Absensi tidak ditemukan' });
+    } catch (error) {
+      console.error('Error updating attendance status:', error);
+      return res.status(500).json({ success: false, message: 'Terjadi kesalahan' });
     }
-    
-    // In-memory fallback
-    const record = db.attendance.find((a: any) => String(a.id) === String(id));
-    if (record) {
-      record.status = status;
-      return res.json({ success: true, message: 'Status berhasil diperbarui' });
-    }
-    return res.status(404).json({ success: false, message: 'Absensi tidak ditemukan' });
   });
 
   app.post('/api/forgot-password', async (req, res) => {
     const { email } = req.body;
-    let foundUser = null;
+    let foundUser: { id: string; name: string; email: string } | null = null;
     let userType = '';
 
-    if (doc) {
-      try {
-        // Check Admins
-        const adminSheet = await getSheet('Admins');
-        if (adminSheet) {
-          const rows = await adminSheet.getRows();
-          const admin = rows.find(r => r.get('email') === email);
-          if (admin) {
-            foundUser = { id: admin.get('id'), name: admin.get('name'), email: admin.get('email') };
-            userType = 'admin';
-          }
-        }
-
-        // Check Employees if not found
-        if (!foundUser) {
-          const empSheet = await getSheet('Employees');
-          if (empSheet) {
-            const rows = await empSheet.getRows();
-            const emp = rows.find(r => r.get('email') === email);
-            if (emp) {
-              foundUser = { id: emp.get('id'), name: emp.get('name'), email: emp.get('email') };
-              userType = 'employee';
-            }
-          }
-        }
-        
-        // Check Users if not found
-        if (!foundUser) {
-          const userSheet = await getSheet('Users');
-          if (userSheet) {
-            const rows = await userSheet.getRows();
-            const user = rows.find(r => r.get('email') === email);
-            if (user) {
-              foundUser = { id: user.get('id'), name: user.get('name'), email: user.get('email') };
-              userType = 'user';
-            }
-          }
-        }
-      } catch (error) {
-        console.error('Error checking email in spreadsheet:', error);
-      }
-    }
-
-    if (!foundUser) {
-      const admin = db.admins.find(a => a.email === email);
+    try {
+      const admin = findRowBy('Admins', 'email', String(email || ''));
       if (admin) {
-        foundUser = admin;
+        foundUser = { id: admin.id, name: admin.name, email: admin.email };
         userType = 'admin';
-      } else {
-        const user = db.users.find(u => u.email === email);
-        if (user) {
-          foundUser = user;
-          userType = 'user';
-        } else {
-          const emp = db.employees.find(e => e.email === email);
-          if (emp) {
-            foundUser = emp;
-            userType = 'employee';
-          }
+      }
+
+      if (!foundUser) {
+        const emp = findRowBy('Employees', 'email', String(email || ''));
+        if (emp) {
+          foundUser = { id: emp.id, name: emp.name, email: emp.email };
+          userType = 'employee';
         }
       }
+
+      if (!foundUser) {
+        const user = findRowBy('Users', 'email', String(email || ''));
+        if (user) {
+          foundUser = { id: user.id, name: user.name, email: user.email };
+          userType = 'user';
+        }
+      }
+    } catch (error) {
+      console.error('Error checking email in SQLite:', error);
     }
 
     if (!foundUser) {
-      // Return success anyway to prevent email enumeration
       return res.json({ success: true, message: 'Jika email terdaftar, tautan reset telah dikirim.' });
     }
 
-    // Generate a simple token (in a real app, use a secure random token and save it to DB with expiration)
     const token = Buffer.from(`${foundUser.id}:${userType}:${Date.now()}`).toString('base64');
-    
-    // Save token to spreadsheet
-    if (doc) {
-      try {
-        const resetSheet = await getOrCreateSheet('PasswordResets', ['token', 'userId', 'userType', 'expiresAt']);
-        if (resetSheet) {
-          await resetSheet.addRow({
-            token,
-            userId: foundUser.id,
-            userType,
-            expiresAt: Date.now() + 3600000 // 1 hour
-          });
-        }
-      } catch (error) {
-        console.error('Error saving reset token:', error);
-      }
+
+    try {
+      upsertRow(
+        'PasswordResets',
+        {
+          token,
+          userId: foundUser.id,
+          userType,
+          expiresAt: String(Date.now() + 3600000),
+        },
+        0
+      );
+      triggerBackgroundSync();
+    } catch (error) {
+      console.error('Error saving reset token:', error);
     }
 
     const resetLink = `${process.env.APP_URL || 'http://localhost:3000'}/reset-password?token=${token}`;
@@ -1580,16 +1151,14 @@ async function startServer() {
       }
     } else {
       console.log(`[MOCK EMAIL] To: ${foundUser.email}, Subject: Reset Password, Link: ${resetLink}`);
-      // For testing without Resend API key, we return the link in the response (only in dev!)
       return res.json({ success: true, message: 'Email reset password telah dikirim (Mock Mode)', mockLink: resetLink });
     }
 
-    res.json({ success: true, message: 'Email reset password telah dikirim' });
+    return res.json({ success: true, message: 'Email reset password telah dikirim' });
   });
 
-  app.post('/api/reset-password', async (req, res) => {
+  app.post('/api/reset-password', (req, res) => {
     const { token, newPassword } = req.body;
-    
     if (!token || !newPassword) {
       return res.status(400).json({ success: false, message: 'Token dan password baru wajib diisi' });
     }
@@ -1598,47 +1167,39 @@ async function startServer() {
     let userType = '';
     let isValidToken = false;
 
-    if (doc) {
-      try {
-        const resetSheet = await getSheet('PasswordResets');
-        if (resetSheet) {
-          const rows = await resetSheet.getRows();
-          const tokenRow = rows.find(r => r.get('token') === token);
-          
-          if (tokenRow) {
-            const expiresAt = parseInt(tokenRow.get('expiresAt'));
-            if (Date.now() > expiresAt) {
-              return res.status(400).json({ success: false, message: 'Token reset password telah kedaluwarsa' });
-            }
-            userId = tokenRow.get('userId');
-            userType = tokenRow.get('userType');
-            isValidToken = true;
-            
-            // Delete used token
-            await tokenRow.delete();
-          }
+    try {
+      const tokenRow = getRowByPk('PasswordResets', String(token));
+      if (tokenRow) {
+        const expiresAt = parseInt(tokenRow.expiresAt, 10);
+        if (Date.now() > expiresAt) {
+          deleteRowByPk('PasswordResets', String(token), true);
+          triggerBackgroundSync();
+          return res.status(400).json({ success: false, message: 'Token reset password telah kedaluwarsa' });
         }
-      } catch (error) {
-        console.error('Error verifying token:', error);
+        userId = tokenRow.userId;
+        userType = tokenRow.userType;
+        isValidToken = true;
+        deleteRowByPk('PasswordResets', String(token), true);
       }
+    } catch (error) {
+      console.error('Error verifying token:', error);
     }
 
-    // Fallback to decoding token if not using spreadsheet (for mock DB)
     if (!isValidToken) {
       try {
-        const decoded = Buffer.from(token, 'base64').toString('utf-8');
+        const decoded = Buffer.from(String(token), 'base64').toString('utf-8');
         const parts = decoded.split(':');
         if (parts.length === 3) {
           userId = parts[0];
           userType = parts[1];
-          const timestamp = parseInt(parts[2]);
+          const timestamp = parseInt(parts[2], 10);
           if (Date.now() - timestamp < 3600000) {
             isValidToken = true;
           } else {
             return res.status(400).json({ success: false, message: 'Token reset password telah kedaluwarsa' });
           }
         }
-      } catch (e) {
+      } catch {
         return res.status(400).json({ success: false, message: 'Token tidak valid' });
       }
     }
@@ -1647,627 +1208,425 @@ async function startServer() {
       return res.status(400).json({ success: false, message: 'Token tidak valid' });
     }
 
-    // Update password
     const hashedNewPassword = hashPassword(newPassword);
     let passwordUpdated = false;
-    if (doc) {
-      try {
-        let sheetName = '';
-        if (userType === 'admin') sheetName = 'Admins';
-        else if (userType === 'employee') sheetName = 'Employees';
-        else if (userType === 'user') sheetName = 'Users';
 
-        if (sheetName) {
-          const sheet = await getSheet(sheetName);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            const userRow = rows.find(r => r.get('id') === userId);
-            if (userRow) {
-              userRow.set('password', hashedNewPassword);
-              await userRow.save();
-              passwordUpdated = true;
-              
-              if (userType === 'user') {
-                const userNip = userRow.get('nip');
-                if (userNip) {
-                  const empSheet = await getSheet('Employees');
-                  if (empSheet) {
-                    const empRows = await empSheet.getRows();
-                    const empRow = empRows.find(r => r.get('nip') === userNip);
-                    if (empRow) {
-                      empRow.set('password', hashedNewPassword);
-                      await empRow.save();
-                    }
-                  }
-                }
-              }
-                 
-              // Clear cache
-              if (sheetName === 'Admins') delete cache['admins'];
-              if (sheetName === 'Employees') delete cache['employees'];
+    try {
+      let table: TableName | null = null;
+      if (userType === 'admin') table = 'Admins';
+      else if (userType === 'employee') table = 'Employees';
+      else if (userType === 'user') table = 'Users';
+
+      if (table) {
+        const userRow = getRowByPk(table, String(userId));
+        if (userRow) {
+          updateRowFields(table, userRow.id, { password: hashedNewPassword }, 0);
+          passwordUpdated = true;
+
+          if (userType === 'user' && userRow.nip) {
+            const empRow = findRowBy('Employees', 'nip', userRow.nip);
+            if (empRow) {
+              updateRowFields('Employees', empRow.id, { password: hashedNewPassword }, 0);
             }
           }
         }
-      } catch (error) {
-        console.error('Error updating password:', error);
-        return res.status(500).json({ success: false, message: 'Gagal memperbarui password' });
       }
-    }
-
-    if (!passwordUpdated) {
-      // Update in-memory DB
-      if (userType === 'admin') {
-        const admin = db.admins.find(a => String(a.id) === String(userId));
-        if (admin) {
-          admin.password = hashedNewPassword;
-          passwordUpdated = true;
-        }
-      } else if (userType === 'user') {
-        const user = db.users.find(u => u.id.toString() === userId);
-        if (user) {
-          user.password = hashedNewPassword;
-          passwordUpdated = true;
-        }
-      } else if (userType === 'employee') {
-        const emp = db.employees.find(e => e.id === userId);
-        if (emp) {
-          (emp as any).password = hashedNewPassword;
-          passwordUpdated = true;
-        }
-      }
+    } catch (error) {
+      console.error('Error updating password:', error);
+      return res.status(500).json({ success: false, message: 'Gagal memperbarui password' });
     }
 
     if (passwordUpdated) {
-      res.json({ success: true, message: 'Password berhasil diperbarui' });
-    } else {
-      res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan' });
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Password berhasil diperbarui' });
     }
+    return res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan' });
   });
 
-  app.get('/api/users', (req, res) => {
-    res.json(db.users.map(u => ({ id: u.id, nip: u.nip, name: u.name, role: u.role })));
+  app.get('/api/users', (_req, res) => {
+    try {
+      const users = getAllRows('Users').map((u) => ({
+        id: u.id,
+        nip: u.nip,
+        name: u.name,
+        role: u.role,
+      }));
+      return res.json(users);
+    } catch (error) {
+      console.error('Error fetching users from SQLite:', error);
+      return res.status(500).json([]);
+    }
   });
 
   // --- Locations API ---
-  app.get('/api/locations', async (req, res) => {
-    if (doc) {
-      try {
-        const locations = await getCachedData('locations', async () => {
-          const sheet = await getOrCreateSheet('Locations', ['id', 'name', 'desa', 'kecamatan', 'kabupaten', 'coordinates', 'radius']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              desa: row.get('desa') || row.get('name') || '',
-              kecamatan: row.get('kecamatan') || '',
-              kabupaten: row.get('kabupaten') || '',
-              coordinates: row.get('coordinates'),
-              radius: row.get('radius') || 250
-            }));
-          }
-          return [];
-        });
-        return res.json(locations);
-      } catch (error) {
-        console.error('Error fetching locations from spreadsheet:', error);
-      }
+  app.get('/api/locations', (_req, res) => {
+    try {
+      const locations = getAllRows('Locations').map((row) => ({
+        id: row.id,
+        desa: row.desa || row.name || '',
+        kecamatan: row.kecamatan || '',
+        kabupaten: row.kabupaten || '',
+        coordinates: row.coordinates,
+        radius: row.radius ? Number(row.radius) : 250,
+      }));
+      return res.json(locations);
+    } catch (error) {
+      console.error('Error fetching locations from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json([
-      { id: "1", desa: "Kantor Induk", kecamatan: "", kabupaten: "", coordinates: "-7.1234, 112.1234", radius: 250 },
-      { id: "2", desa: "Pustu A", kecamatan: "", kabupaten: "", coordinates: "-7.1235, 112.1235", radius: 250 }
-    ]);
   });
 
-  app.post('/api/locations', async (req, res) => {
-    const location = req.body;
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Locations', ['id', 'name', 'desa', 'kecamatan', 'kabupaten', 'coordinates', 'radius']);
-        if (sheet) {
-          await sheet.addRow({
-            id: Date.now().toString(),
-            name: location.desa || '',
-            desa: location.desa || '',
-            kecamatan: location.kecamatan || '',
-            kabupaten: location.kabupaten || '',
-            coordinates: location.coordinates || '',
-            radius: location.radius || 250
-          });
-          delete cache['locations'];
-        }
-      } catch (error) {
-        console.error('Error saving location to spreadsheet:', error);
-      }
+  app.post('/api/locations', (req, res) => {
+    const location = req.body || {};
+    try {
+      upsertRow(
+        'Locations',
+        {
+          id: location.id ? String(location.id) : Date.now().toString(),
+          name: location.desa || '',
+          desa: location.desa || '',
+          kecamatan: location.kecamatan || '',
+          kabupaten: location.kabupaten || '',
+          coordinates: location.coordinates || '',
+          radius: String(location.radius || 250),
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Lokasi berhasil ditambahkan' });
+    } catch (error) {
+      console.error('Error saving location to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menambahkan lokasi' });
     }
-    res.json({ success: true, message: 'Lokasi berhasil ditambahkan' });
   });
 
-  app.delete('/api/locations/:id', async (req, res) => {
+  app.delete('/api/locations/:id', (req, res) => {
     const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Locations');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['locations'];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting location from spreadsheet:', error);
-      }
+    try {
+      deleteRowByPk('Locations', id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Lokasi berhasil dihapus' });
+    } catch (error) {
+      console.error('Error deleting location from SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus lokasi' });
     }
-    res.json({ success: true, message: 'Lokasi berhasil dihapus' });
   });
 
-// --- Units API ---
-  app.get('/api/units', async (req, res) => {
-    if (doc) {
-      try {
-        const units = await getCachedData('units', async () => {
-          const sheet = await getOrCreateSheet('Units', ['id', 'name']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              name: row.get('name')
-            }));
-          }
-          return [];
-        });
-        return res.json(units);
-      } catch (error) {
-        console.error('Error fetching units:', error);
-      }
+  // --- Units API ---
+  app.get('/api/units', (_req, res) => {
+    try {
+      const units = getAllRows('Units').map((row) => ({
+        id: row.id,
+        name: row.name,
+      }));
+      return res.json(units);
+    } catch (error) {
+      console.error('Error fetching units from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json((db as any).units || []);
   });
 
-  app.post('/api/units', async (req, res) => {
-    const unit = req.body;
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Units', ['id', 'name']);
-        if (sheet) {
-          if (unit.id) {
-            const rows = await sheet.getRows();
-            const existingRow = rows.find(r => r.get('id') === unit.id);
-            if (existingRow) {
-              existingRow.set('name', unit.name || '');
-              await existingRow.save();
-            } else {
-              await sheet.addRow(unit);
-            }
-          } else {
-            unit.id = Date.now().toString();
-            await sheet.addRow(unit);
-          }
-          delete cache['units'];
-        }
-      } catch (error) {
-        console.error('Error saving unit:', error);
-      }
-    } else {
-      unit.id = unit.id || Date.now().toString();
-      if (!(db as any).units) (db as any).units = [];
-      const index = (db as any).units.findIndex((u: any) => u.id === unit.id);
-      if (index >= 0) (db as any).units[index] = unit;
-      else (db as any).units.push(unit);
+  app.post('/api/units', (req, res) => {
+    const unit = req.body || {};
+    try {
+      const id = unit.id ? String(unit.id) : Date.now().toString();
+      upsertRow('Units', { id, name: unit.name || '' }, 0);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Unit berhasil disimpan' });
+    } catch (error) {
+      console.error('Error saving unit to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan unit' });
     }
-    res.json({ success: true, message: 'Unit berhasil disimpan' });
   });
 
-  app.delete('/api/units/:id', async (req, res) => {
+  app.delete('/api/units/:id', (req, res) => {
     const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Units');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['units'];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting unit:', error);
-      }
-    } else {
-       if ((db as any).units) (db as any).units = (db as any).units.filter((u: any) => u.id !== id);
+    try {
+      deleteRowByPk('Units', id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Unit berhasil dihapus' });
+    } catch (error) {
+      console.error('Error deleting unit from SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus unit' });
     }
-    res.json({ success: true, message: 'Unit berhasil dihapus' });
   });
 
   // --- Shifts API ---
-  app.get('/api/shifts', async (req, res) => {
-    if (doc) {
-      try {
-        const shifts = await getCachedData('shifts', async () => {
-          const sheet = await getOrCreateSheet('Shifts', ['id', 'name', 'startTime', 'endTime', 'fridayEndTime', 'saturdayEndTime', 'checkInBeforeMinutes', 'checkInAfterMinutes', 'checkOutBeforeMinutes', 'checkOutAfterMinutes', 'crossesMidnight', 'isActive', 'unit', 'isOffSunday', 'isOffHoliday']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              name: row.get('name'),
-              startTime: row.get('startTime'),
-              endTime: row.get('endTime'),
-              fridayEndTime: row.get('fridayEndTime') || '',
-              saturdayEndTime: row.get('saturdayEndTime') || '',
-              checkInBeforeMinutes: parseInt(row.get('checkInBeforeMinutes') || '60'),
-              checkInAfterMinutes: parseInt(row.get('checkInAfterMinutes') || '15'),
-              checkOutBeforeMinutes: parseInt(row.get('checkOutBeforeMinutes') || '10'),
-              checkOutAfterMinutes: parseInt(row.get('checkOutAfterMinutes') || '120'),
-              crossesMidnight: String(row.get('crossesMidnight')).toLowerCase() === 'true',
-              isActive: String(row.get('isActive')).toLowerCase() === 'true',
-              unit: row.get('unit') || '',
-              isOffSunday: String(row.get('isOffSunday')).toLowerCase() === 'true',
-              isOffHoliday: String(row.get('isOffHoliday')).toLowerCase() === 'true'
-            }));
-          }
-          return [];
-        });
-        return res.json(shifts);
-      } catch (error) {
-        console.error('Error fetching shifts from spreadsheet:', error);
-      }
+  app.get('/api/shifts', (_req, res) => {
+    try {
+      const shifts = getAllRows('Shifts').map((row) => ({
+        id: row.id,
+        name: row.name,
+        startTime: row.startTime,
+        endTime: row.endTime,
+        fridayEndTime: row.fridayEndTime || '',
+        saturdayEndTime: row.saturdayEndTime || '',
+        checkInBeforeMinutes: parseInt(row.checkInBeforeMinutes || '60', 10),
+        checkInAfterMinutes: parseInt(row.checkInAfterMinutes || '15', 10),
+        checkOutBeforeMinutes: parseInt(row.checkOutBeforeMinutes || '10', 10),
+        checkOutAfterMinutes: parseInt(row.checkOutAfterMinutes || '120', 10),
+        crossesMidnight: String(row.crossesMidnight).toLowerCase() === 'true',
+        isActive: String(row.isActive).toLowerCase() === 'true',
+        unit: row.unit || '',
+        isOffSunday: String(row.isOffSunday).toLowerCase() === 'true',
+        isOffHoliday: String(row.isOffHoliday).toLowerCase() === 'true',
+      }));
+      return res.json(shifts);
+    } catch (error) {
+      console.error('Error fetching shifts from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json([
-      { id: "1", name: "Pagi", startTime: "08:00", endTime: "16:00", fridayEndTime: "10:50", saturdayEndTime: "12:30", checkInBeforeMinutes: 60, checkInAfterMinutes: 15, checkOutBeforeMinutes: 10, checkOutAfterMinutes: 120, crossesMidnight: false, isActive: true, unit: "" },
-      { id: "2", name: "Malam", startTime: "20:00", endTime: "04:00", fridayEndTime: "", saturdayEndTime: "", checkInBeforeMinutes: 60, checkInAfterMinutes: 15, checkOutBeforeMinutes: 10, checkOutAfterMinutes: 120, crossesMidnight: true, isActive: true, unit: "" }
-    ]);
   });
 
-  app.post('/api/shifts', async (req, res) => {
-    const shift = req.body;
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Shifts', ['id', 'name', 'startTime', 'endTime', 'fridayEndTime', 'saturdayEndTime', 'checkInBeforeMinutes', 'checkInAfterMinutes', 'checkOutBeforeMinutes', 'checkOutAfterMinutes', 'crossesMidnight', 'isActive', 'unit', 'isOffSunday', 'isOffHoliday']);
-        if (sheet) {
-          await sheet.addRow({
-            ...shift,
-            checkInBeforeMinutes: (shift.checkInBeforeMinutes || 60).toString(),
-            checkInAfterMinutes: (shift.checkInAfterMinutes || 15).toString(),
-            checkOutBeforeMinutes: (shift.checkOutBeforeMinutes || 10).toString(),
-            checkOutAfterMinutes: (shift.checkOutAfterMinutes || 120).toString(),
-            crossesMidnight: shift.crossesMidnight.toString(),
-            isActive: shift.isActive.toString(),
+  app.post('/api/shifts', (req, res) => {
+    const shift = req.body || {};
+    try {
+      upsertRow(
+        'Shifts',
+        {
+          id: shift.id ? String(shift.id) : Date.now().toString(),
+          name: shift.name || '',
+          startTime: shift.startTime || '',
+          endTime: shift.endTime || '',
+          fridayEndTime: shift.fridayEndTime || '',
+          saturdayEndTime: shift.saturdayEndTime || '',
+          checkInBeforeMinutes: String(shift.checkInBeforeMinutes ?? 60),
+          checkInAfterMinutes: String(shift.checkInAfterMinutes ?? 15),
+          checkOutBeforeMinutes: String(shift.checkOutBeforeMinutes ?? 10),
+          checkOutAfterMinutes: String(shift.checkOutAfterMinutes ?? 120),
+          crossesMidnight: Boolean(shift.crossesMidnight).toString(),
+          isActive: Boolean(shift.isActive).toString(),
+          unit: shift.unit || '',
+          isOffSunday: Boolean(shift.isOffSunday).toString(),
+          isOffHoliday: Boolean(shift.isOffHoliday).toString(),
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Shift berhasil ditambahkan' });
+    } catch (error) {
+      console.error('Error saving shift to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan shift' });
+    }
+  });
+
+  app.delete('/api/shifts/:id', (req, res) => {
+    const { id } = req.params;
+    try {
+      deleteRowByPk('Shifts', id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Shift berhasil dihapus' });
+    } catch (error) {
+      console.error('Error deleting shift from SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus shift' });
+    }
+  });
+
+  app.put('/api/shifts/:id', (req, res) => {
+    const { id } = req.params;
+    const shift = req.body || {};
+    try {
+      const existing = getRowByPk('Shifts', id);
+      if (existing) {
+        updateRowFields(
+          'Shifts',
+          id,
+          {
+            name: shift.name,
+            startTime: shift.startTime,
+            endTime: shift.endTime,
+            fridayEndTime: shift.fridayEndTime || '',
+            saturdayEndTime: shift.saturdayEndTime || '',
+            checkInBeforeMinutes: String(shift.checkInBeforeMinutes ?? 60),
+            checkInAfterMinutes: String(shift.checkInAfterMinutes ?? 15),
+            checkOutBeforeMinutes: String(shift.checkOutBeforeMinutes ?? 10),
+            checkOutAfterMinutes: String(shift.checkOutAfterMinutes ?? 120),
+            crossesMidnight: Boolean(shift.crossesMidnight).toString(),
+            isActive: Boolean(shift.isActive).toString(),
             unit: shift.unit || '',
-            isOffSunday: (shift.isOffSunday || false).toString(),
-            isOffHoliday: (shift.isOffHoliday || false).toString()
-          });
-          delete cache['shifts'];
-        }
-      } catch (error) {
-        console.error('Error saving shift to spreadsheet:', error);
+            isOffSunday: Boolean(shift.isOffSunday).toString(),
+            isOffHoliday: Boolean(shift.isOffHoliday).toString(),
+          },
+          0
+        );
+        triggerBackgroundSync();
       }
+      return res.json({ success: true, message: 'Shift berhasil diperbarui' });
+    } catch (error) {
+      console.error('Error updating shift in SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal memperbarui shift' });
     }
-    res.json({ success: true, message: 'Shift berhasil ditambahkan' });
-  });
-
-  app.delete('/api/shifts/:id', async (req, res) => {
-    const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Shifts');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => r.get('id') === id);
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['shifts'];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting shift from spreadsheet:', error);
-      }
-    }
-    res.json({ success: true, message: 'Shift berhasil dihapus' });
-  });
-
-  app.put('/api/shifts/:id', async (req, res) => {
-    const { id } = req.params;
-    const shift = req.body;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Shifts');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToUpdate = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToUpdate) {
-            rowToUpdate.set('name', shift.name);
-            rowToUpdate.set('startTime', shift.startTime);
-            rowToUpdate.set('endTime', shift.endTime);
-            rowToUpdate.set('fridayEndTime', shift.fridayEndTime || '');
-            rowToUpdate.set('saturdayEndTime', shift.saturdayEndTime || '');
-            rowToUpdate.set('checkInBeforeMinutes', (shift.checkInBeforeMinutes || 60).toString());
-            rowToUpdate.set('checkInAfterMinutes', (shift.checkInAfterMinutes || 15).toString());
-            rowToUpdate.set('checkOutBeforeMinutes', (shift.checkOutBeforeMinutes || 10).toString());
-            rowToUpdate.set('checkOutAfterMinutes', (shift.checkOutAfterMinutes || 120).toString());
-            rowToUpdate.set('crossesMidnight', shift.crossesMidnight.toString());
-            rowToUpdate.set('isActive', shift.isActive.toString());
-            rowToUpdate.set('unit', shift.unit || '');
-            rowToUpdate.set('isOffSunday', (shift.isOffSunday || false).toString());
-            rowToUpdate.set('isOffHoliday', (shift.isOffHoliday || false).toString());
-            await rowToUpdate.save();
-            delete cache['shifts'];
-          }
-        }
-      } catch (error) {
-        console.error('Error updating shift in spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal memperbarui shift di spreadsheet' });
-      }
-    }
-    res.json({ success: true, message: 'Shift berhasil diperbarui' });
   });
 
   // --- Announcements API ---
-  app.get('/api/announcements', async (req, res) => {
-    if (doc) {
-      try {
-        const announcements = await getCachedData('announcements', async () => {
-          const sheet = await getOrCreateSheet('Announcements', ['id', 'title', 'content', 'date', 'expiryDate', 'isActive']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              title: row.get('title'),
-              content: row.get('content'),
-              date: row.get('date'),
-              expiryDate: row.get('expiryDate'),
-              isActive: String(row.get('isActive')).toLowerCase() === 'true'
-            }));
-          }
-          return [];
-        });
-        return res.json(announcements);
-      } catch (error) {
-        console.error('Error fetching announcements from spreadsheet:', error);
-      }
+  app.get('/api/announcements', (_req, res) => {
+    try {
+      const announcements = getAllRows('Announcements').map((row) => ({
+        id: row.id,
+        title: row.title,
+        content: row.content,
+        date: row.date,
+        expiryDate: row.expiryDate,
+        isActive: String(row.isActive).toLowerCase() === 'true',
+      }));
+      return res.json(announcements);
+    } catch (error) {
+      console.error('Error fetching announcements from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json([]);
   });
 
-  app.post('/api/announcements', async (req, res) => {
-    const announcement = req.body;
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Announcements', ['id', 'title', 'content', 'date', 'expiryDate', 'isActive']);
-        if (sheet) {
-          await sheet.addRow({
-            ...announcement,
-            isActive: announcement.isActive.toString(),
-            date: announcement.date || new Date().toISOString().split('T')[0]
-          });
-          delete cache['announcements'];
-        }
-      } catch (error) {
-        console.error('Error saving announcement to spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menyimpan pengumuman' });
-      }
+  app.post('/api/announcements', (req, res) => {
+    const announcement = req.body || {};
+    try {
+      upsertRow(
+        'Announcements',
+        {
+          id: announcement.id ? String(announcement.id) : Date.now().toString(),
+          title: announcement.title || '',
+          content: announcement.content || '',
+          date: announcement.date || new Date().toISOString().split('T')[0],
+          expiryDate: announcement.expiryDate || '',
+          isActive: Boolean(announcement.isActive).toString(),
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Pengumuman berhasil ditambahkan' });
+    } catch (error) {
+      console.error('Error saving announcement to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan pengumuman' });
     }
-    res.json({ success: true, message: 'Pengumuman berhasil ditambahkan' });
   });
 
-  app.put('/api/announcements/:id', async (req, res) => {
+  app.put('/api/announcements/:id', (req, res) => {
     const { id } = req.params;
     const { isActive } = req.body;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Announcements');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToUpdate = rows.find(r => r.get('id') === id);
-          if (rowToUpdate) {
-            rowToUpdate.set('isActive', isActive.toString());
-            await rowToUpdate.save();
-            delete cache['announcements'];
-          }
-        }
-      } catch (error) {
-        console.error('Error updating announcement:', error);
-        return res.status(500).json({ success: false, message: 'Gagal update pengumuman' });
-      }
+    try {
+      updateRowFields('Announcements', id, { isActive: Boolean(isActive).toString() }, 0);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Pengumuman diupdate' });
+    } catch (error) {
+      console.error('Error updating announcement:', error);
+      return res.status(500).json({ success: false, message: 'Gagal update pengumuman' });
     }
-    res.json({ success: true, message: 'Pengumuman diupdate' });
   });
 
-  app.delete('/api/announcements/:id', async (req, res) => {
+  app.delete('/api/announcements/:id', (req, res) => {
     const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Announcements');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => r.get('id') === id);
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['announcements'];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting announcement:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menghapus pengumuman' });
-      }
+    try {
+      deleteRowByPk('Announcements', id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Pengumuman dihapus' });
+    } catch (error) {
+      console.error('Error deleting announcement:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus pengumuman' });
     }
-    res.json({ success: true, message: 'Pengumuman dihapus' });
   });
 
   // --- Holidays API ---
-  app.get('/api/holidays', async (req, res) => {
-    if (doc) {
-      try {
-        const items = await getCachedData('holidays', async () => {
-          const sheet = await getOrCreateSheet('Holidays', ['id', 'date', 'name']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              date: row.get('date'),
-              name: row.get('name')
-            }));
-          }
-          return [];
-        });
-        return res.json(items);
-      } catch (error) {
-        console.error('Error fetching from spreadsheet:', error);
-      }
+  app.get('/api/holidays', (_req, res) => {
+    try {
+      const items = getAllRows('Holidays').map((row) => ({
+        id: row.id,
+        date: row.date,
+        name: row.name,
+      }));
+      return res.json(items);
+    } catch (error) {
+      console.error('Error fetching holidays from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json([]);
   });
 
-  app.post('/api/holidays', async (req, res) => {
-    const item = req.body;
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Holidays', ['id', 'date', 'name']);
-        if (sheet) {
-          await sheet.addRow({
-            id: item.id || Date.now().toString(),
-            date: item.date,
-            name: item.name
-          });
-          delete cache['holidays'];
-          return res.json({ success: true, message: 'Added successfully' });
-        }
-      } catch (error) {
-        console.error('Error adding to spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Failed to add item' });
-      }
+  app.post('/api/holidays', (req, res) => {
+    const item = req.body || {};
+    try {
+      upsertRow(
+        'Holidays',
+        {
+          id: item.id ? String(item.id) : Date.now().toString(),
+          date: item.date || '',
+          name: item.name || '',
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Added successfully' });
+    } catch (error) {
+      console.error('Error adding holiday to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Failed to add item' });
     }
-    res.json({ success: false, message: 'No connection' });
   });
 
-  app.delete('/api/holidays/:id', async (req, res) => {
+  app.delete('/api/holidays/:id', (req, res) => {
     const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('Holidays');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => r.get('id') === id);
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['holidays'];
-            return res.json({ success: true });
-          } else {
-            return res.status(404).json({ success: false });
-          }
-        }
-      } catch (error) {
-        return res.status(500).json({ success: false });
+    try {
+      const deleted = deleteRowByPk('Holidays', id, true);
+      if (deleted) {
+        triggerBackgroundSync();
+        return res.json({ success: true });
       }
+      return res.status(404).json({ success: false });
+    } catch (error) {
+      console.error('Error deleting holiday from SQLite:', error);
+      return res.status(500).json({ success: false });
     }
-    res.json({ success: false });
   });
 
   // --- Settings API ---
-  app.get('/api/settings', async (req, res) => {
-    if (doc) {
-      try {
-        const settingsPayload = await getCachedData('settings', async () => {
-          const sheet = await getOrCreateSheet('Settings', ['key', 'value']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            const settings: any = {};
-            rows.forEach(row => {
-              try {
-                settings[row.get('key')] = JSON.parse(row.get('value'));
-              } catch (e) {
-                settings[row.get('key')] = row.get('value');
-              }
-            });
-            return settings;
-          }
-          return {};
-        });
-        if (Object.keys(settingsPayload).length > 0) {
-          return res.json(settingsPayload);
-        }
-      } catch (error) {
-        console.error('Error fetching settings from spreadsheet:', error);
+  app.get('/api/settings', (_req, res) => {
+    try {
+      const settingsPayload = loadAllSettingsFromSqlite();
+      if (Object.keys(settingsPayload).length > 0) {
+        return res.json(settingsPayload);
       }
+    } catch (error) {
+      console.error('Error fetching settings from SQLite:', error);
     }
-    res.json(db.settings);
+    return res.json(DEFAULT_SETTINGS);
   });
 
-  app.post('/api/settings', async (req, res) => {
+  app.post('/api/settings', (req, res) => {
     const { key, value } = req.body;
-    db.settings = { ...db.settings, [key]: value };
-    
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('Settings', ['key', 'value']);
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const existingRow = rows.find(r => r.get('key') === key);
-          
-          // Google Sheets cell limit is 50,000 characters.
-          // If value is a large object (like generalSettings with appLogo), we might need to handle it carefully.
-          // For now, we stringify it. If it fails, we catch the error.
-          const stringifiedValue = JSON.stringify(value);
-          
-          if (existingRow) {
-            existingRow.set('value', stringifiedValue);
-            await existingRow.save();
-          } else {
-            await sheet.addRow({ key, value: stringifiedValue });
-          }
-          delete cache['settings'];
-        }
-      } catch (error) {
-        console.error('Error saving settings to spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menyimpan ke spreadsheet. Mungkin ukuran data terlalu besar (misal: gambar logo).' });
-      }
+    if (!key) {
+      return res.status(400).json({ success: false, message: 'Key pengaturan wajib diisi.' });
     }
-    res.json({ success: true, message: 'Pengaturan berhasil disimpan' });
+
+    try {
+      const stringifiedValue = typeof value === 'string' ? value : JSON.stringify(value);
+      upsertRow('Settings', { key: String(key), value: stringifiedValue }, 0);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Pengaturan berhasil disimpan' });
+    } catch (error) {
+      console.error('Error saving settings to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan pengaturan.' });
+    }
   });
 
   // --- Activity Schedules (Senam & Apel) API ---
-  app.get('/api/activity-schedules', async (req, res) => {
-    if (doc) {
-      try {
-        const schedules = await getCachedData('activitySchedules', async () => {
-          const sheet = await getOrCreateSheet('ActivitySchedules', [
-            'id',
-            'name',
-            'activityType',
-            'locationName',
-            'coordinates',
-            'radius',
-            'day',
-            'time',
-            'isActive'
-          ]);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            return rows.map(row => ({
-              id: row.get('id'),
-              name: row.get('name') || '',
-              activityType: row.get('activityType') || 'senam',
-              locationName: row.get('locationName') || 'Kantor Induk',
-              coordinates: row.get('coordinates') || '',
-              radius: parseInt(row.get('radius') || '200', 10) || 200,
-              day: row.get('day') || 'Jumat',
-              time: row.get('time') || '07:00',
-              isActive: String(row.get('isActive')).toLowerCase() === 'true'
-            }));
-          }
-          return [];
-        });
-        return res.json(schedules);
-      } catch (error) {
-        console.error('Error fetching activity schedules from spreadsheet:', error);
-      }
+  app.get('/api/activity-schedules', (_req, res) => {
+    try {
+      const schedules = getAllRows('ActivitySchedules').map((row) => ({
+        id: row.id,
+        name: row.name || '',
+        activityType: row.activityType || 'senam',
+        locationName: row.locationName || 'Kantor Induk',
+        coordinates: row.coordinates || '',
+        radius: parseInt(row.radius || '200', 10) || 200,
+        day: row.day || 'Jumat',
+        time: row.time || '07:00',
+        isActive: String(row.isActive).toLowerCase() === 'true',
+      }));
+      return res.json(schedules);
+    } catch (error) {
+      console.error('Error fetching activity schedules from SQLite:', error);
+      return res.status(500).json([]);
     }
-    res.json(db.activitySchedules);
   });
 
-  app.post('/api/activity-schedules', async (req, res) => {
-    const schedule = req.body;
+  app.post('/api/activity-schedules', (req, res) => {
+    const schedule = req.body || {};
     const newId = schedule.id ? String(schedule.id) : Date.now().toString();
     const inferredType =
       schedule.activityType === 'apel' || schedule.activityType === 'senam'
@@ -2285,203 +1644,107 @@ async function startServer() {
       radius: parseInt(String(schedule.radius || 200), 10) || 200,
       day: schedule.day || 'Jumat',
       time: schedule.time || '07:00',
-      isActive: schedule.isActive !== false
+      isActive: schedule.isActive !== false,
     };
 
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('ActivitySchedules', [
-          'id',
-          'name',
-          'activityType',
-          'locationName',
-          'coordinates',
-          'radius',
-          'day',
-          'time',
-          'isActive'
-        ]);
-        if (sheet) {
-          await sheet.addRow({
-            ...record,
-            radius: record.radius.toString(),
-            isActive: record.isActive.toString()
-          });
-          delete cache['activitySchedules'];
-        }
-      } catch (error) {
-        console.error('Error saving activity schedule to spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menyimpan jadwal kegiatan ke spreadsheet' });
-      }
-    } else {
-      db.activitySchedules.push(record);
+    try {
+      upsertRow(
+        'ActivitySchedules',
+        {
+          ...record,
+          radius: record.radius.toString(),
+          isActive: record.isActive.toString(),
+        },
+        0
+      );
+      triggerBackgroundSync();
+      return res.json({
+        success: true,
+        id: newId,
+        schedule: record,
+        message: 'Jadwal kegiatan berhasil disimpan',
+      });
+    } catch (error) {
+      console.error('Error saving activity schedule to SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan jadwal kegiatan' });
     }
-
-    res.json({ success: true, id: newId, schedule: record, message: 'Jadwal kegiatan berhasil disimpan' });
   });
 
-  app.put('/api/activity-schedules/:id', async (req, res) => {
+  app.put('/api/activity-schedules/:id', (req, res) => {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = req.body || {};
     const inferredType =
       updates.activityType === 'apel' || updates.activityType === 'senam'
         ? updates.activityType
         : updates.name
-          ? (String(updates.name).toLowerCase().includes('apel') ? 'apel' : 'senam')
+          ? String(updates.name).toLowerCase().includes('apel')
+            ? 'apel'
+            : 'senam'
           : undefined;
 
-    if (doc) {
-      try {
-        const sheet = await getOrCreateSheet('ActivitySchedules', [
-          'id',
-          'name',
-          'activityType',
-          'locationName',
-          'coordinates',
-          'radius',
-          'day',
-          'time',
-          'isActive'
-        ]);
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToUpdate = rows.find(r => String(r.get('id')) === String(id));
-          if (!rowToUpdate) {
-            return res.status(404).json({ success: false, message: 'Jadwal kegiatan tidak ditemukan' });
-          }
-          if (updates.name !== undefined) rowToUpdate.set('name', updates.name);
-          if (inferredType !== undefined) rowToUpdate.set('activityType', inferredType);
-          if (updates.locationName !== undefined) rowToUpdate.set('locationName', updates.locationName);
-          if (updates.coordinates !== undefined) rowToUpdate.set('coordinates', updates.coordinates);
-          if (updates.radius !== undefined) rowToUpdate.set('radius', String(updates.radius || 200));
-          if (updates.day !== undefined) rowToUpdate.set('day', updates.day);
-          if (updates.time !== undefined) rowToUpdate.set('time', updates.time);
-          if (updates.isActive !== undefined) rowToUpdate.set('isActive', Boolean(updates.isActive).toString());
-          await rowToUpdate.save();
-          delete cache['activitySchedules'];
-        }
-      } catch (error) {
-        console.error('Error updating activity schedule in spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal memperbarui jadwal kegiatan' });
-      }
-    } else {
-      const idx = db.activitySchedules.findIndex((s: any) => String(s.id) === String(id));
-      if (idx === -1) {
+    try {
+      const existing = getRowByPk('ActivitySchedules', id);
+      if (!existing) {
         return res.status(404).json({ success: false, message: 'Jadwal kegiatan tidak ditemukan' });
       }
-      db.activitySchedules[idx] = {
-        ...db.activitySchedules[idx],
-        ...updates,
-        ...(inferredType ? { activityType: inferredType } : {})
-      };
-    }
 
-    res.json({ success: true, message: 'Jadwal kegiatan berhasil diperbarui' });
+      const fields: Record<string, unknown> = {};
+      if (updates.name !== undefined) fields.name = updates.name;
+      if (inferredType !== undefined) fields.activityType = inferredType;
+      if (updates.locationName !== undefined) fields.locationName = updates.locationName;
+      if (updates.coordinates !== undefined) fields.coordinates = updates.coordinates;
+      if (updates.radius !== undefined) fields.radius = String(updates.radius || 200);
+      if (updates.day !== undefined) fields.day = updates.day;
+      if (updates.time !== undefined) fields.time = updates.time;
+      if (updates.isActive !== undefined) fields.isActive = Boolean(updates.isActive).toString();
+
+      updateRowFields('ActivitySchedules', id, fields, 0);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Jadwal kegiatan berhasil diperbarui' });
+    } catch (error) {
+      console.error('Error updating activity schedule in SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal memperbarui jadwal kegiatan' });
+    }
   });
 
-  app.delete('/api/activity-schedules/:id', async (req, res) => {
+  app.delete('/api/activity-schedules/:id', (req, res) => {
     const { id } = req.params;
-    if (doc) {
-      try {
-        const sheet = await getSheet('ActivitySchedules');
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache['activitySchedules'];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting activity schedule from spreadsheet:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menghapus jadwal kegiatan' });
-      }
-    } else {
-      db.activitySchedules = db.activitySchedules.filter((s: any) => String(s.id) !== String(id));
+    try {
+      deleteRowByPk('ActivitySchedules', id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Jadwal kegiatan berhasil dihapus' });
+    } catch (error) {
+      console.error('Error deleting activity schedule from SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus jadwal kegiatan' });
     }
-
-    res.json({ success: true, message: 'Jadwal kegiatan berhasil dihapus' });
   });
 
-  // --- Activity Attendance API (Separate Sheets: AbsensiSenam & AbsensiApel) ---
-  const ACTIVITY_HEADERS = [
-    'id',
-    'nip',
-    'name',
-    'activityId',
-    'activityName',
-    'date',
-    'time',
-    'location',
-    'coordinates',
-    'distance',
-    'status',
-    'photoUrl'
-  ];
+  // --- Activity Attendance API (Separate Tables & Sheets: AbsensiSenam & AbsensiApel) ---
+  const getActivityTableName = (type: string): 'AbsensiApel' | 'AbsensiSenam' =>
+    type === 'apel' ? 'AbsensiApel' : 'AbsensiSenam';
 
-  const getActivitySheetName = (type: string) => (type === 'apel' ? 'AbsensiApel' : 'AbsensiSenam');
-  const getActivityCacheKey = (type: string) => (type === 'apel' ? 'apelAttendance' : 'senamAttendance');
-
-  const fetchActivityRowsByType = async (type: 'senam' | 'apel') => {
-    const sheetName = getActivitySheetName(type);
-    const cacheKey = getActivityCacheKey(type);
-
-    if (doc) {
-      return await getCachedData(cacheKey, async () => {
-        const sheet = await getOrCreateSheet(sheetName, ACTIVITY_HEADERS);
-        if (!sheet) return [];
-        const rows = await sheet.getRows();
-        return rows.map(row => ({
-          id: row.get('id'),
-          nip: row.get('nip'),
-          name: row.get('name'),
-          activityId: row.get('activityId') || '',
-          activityName: row.get('activityName') || (type === 'apel' ? 'Upacara Apel' : 'Senam Pagi'),
-          activityType: type,
-          date: row.get('date'),
-          time: row.get('time'),
-          location: row.get('location') || '',
-          coordinates: row.get('coordinates') || '',
-          distance: row.get('distance') ? Number(row.get('distance')) : 0,
-          status: row.get('status') || 'Hadir',
-          photoUrl: row.get('photoUrl') && String(row.get('photoUrl')).startsWith('data:')
-            ? `/api/activity-attendance/${type}/${row.get('id')}/photo`
-            : (row.get('photoUrl') || '')
-        }));
-      });
-    }
-
-    const list = type === 'apel' ? db.apelAttendance : db.senamAttendance;
-    return list.map((a: any) => ({
-      ...a,
-      activityType: type,
-      photoUrl: a.photoUrl && typeof a.photoUrl === 'string' && a.photoUrl.startsWith('data:')
-        ? `/api/activity-attendance/${type}/${a.id}/photo`
-        : (a.photoUrl || '')
-    }));
+  const fetchActivityRowsByType = (type: 'senam' | 'apel') => {
+    const tableName = getActivityTableName(type);
+    return getAllRows(tableName).map((row) => mapActivityRow(row, type));
   };
 
-  app.get('/api/activity-attendance', async (req, res) => {
+  app.get('/api/activity-attendance', (req, res) => {
     const { type = 'all', startDate, endDate, nip } = req.query;
     try {
       let records: any[] = [];
       if (type === 'senam') {
-        records = await fetchActivityRowsByType('senam');
+        records = fetchActivityRowsByType('senam');
       } else if (type === 'apel') {
-        records = await fetchActivityRowsByType('apel');
+        records = fetchActivityRowsByType('apel');
       } else {
-        const [senamRows, apelRows] = await Promise.all([
-          fetchActivityRowsByType('senam'),
-          fetchActivityRowsByType('apel')
-        ]);
-        records = [...senamRows, ...apelRows];
+        records = [...fetchActivityRowsByType('senam'), ...fetchActivityRowsByType('apel')];
       }
 
       if (startDate && endDate) {
-        records = records.filter(r => r.date >= String(startDate) && r.date <= String(endDate));
+        records = records.filter((r) => r.date >= String(startDate) && r.date <= String(endDate));
       }
       if (nip) {
-        records = records.filter(r => String(r.nip) === String(nip));
+        records = records.filter((r) => String(r.nip) === String(nip));
       }
 
       records.sort((a, b) => {
@@ -2490,33 +1753,22 @@ async function startServer() {
         return keyB.localeCompare(keyA);
       });
 
-      res.json(records);
+      return res.json(records);
     } catch (error) {
       console.error('Error fetching activity attendance:', error);
-      res.status(500).json({ success: false, message: 'Gagal mengambil data absensi kegiatan' });
+      return res.status(500).json({ success: false, message: 'Gagal mengambil data absensi kegiatan' });
     }
   });
 
-  app.get('/api/activity-attendance/:type/:id/photo', async (req, res) => {
+  app.get('/api/activity-attendance/:type/:id/photo', (req, res) => {
     const { type, id } = req.params;
     const normalizedType: 'senam' | 'apel' = type === 'apel' ? 'apel' : 'senam';
 
     try {
-      let photoUrl = '';
-      if (doc) {
-        const sheet = await getOrCreateSheet(getActivitySheetName(normalizedType), ACTIVITY_HEADERS);
-        if (!sheet) return res.status(500).send('Database unavailable');
-        const rows = await sheet.getRows();
-        const targetRow = rows.find(row => String(row.get('id')) === String(id));
-        if (!targetRow) return res.status(404).send('Not found');
-        photoUrl = targetRow.get('photoUrl') || '';
-      } else {
-        const list = normalizedType === 'apel' ? db.apelAttendance : db.senamAttendance;
-        const target = list.find((a: any) => String(a.id) === String(id));
-        if (!target) return res.status(404).send('Not found');
-        photoUrl = target.photoUrl || '';
-      }
+      const targetRow = getRowByPk(getActivityTableName(normalizedType), id);
+      if (!targetRow) return res.status(404).send('Not found');
 
+      const photoUrl = targetRow.photoUrl || '';
       if (!photoUrl || !photoUrl.startsWith('data:')) {
         return res.status(404).send('No photo for this record');
       }
@@ -2529,15 +1781,15 @@ async function startServer() {
       const mimeType = matches[1];
       const buffer = Buffer.from(matches[2], 'base64');
       res.set('Content-Type', mimeType);
-      res.send(buffer);
+      return res.send(buffer);
     } catch (e) {
       console.error('Error serving activity attendance photo:', e);
-      res.status(500).send('Internal error');
+      return res.status(500).send('Internal error');
     }
   });
 
-  app.post('/api/activity-attendance', async (req, res) => {
-    const data = req.body;
+  app.post('/api/activity-attendance', (req, res) => {
+    const data = req.body || {};
     const normalizedType: 'senam' | 'apel' =
       data.activityType === 'apel' || String(data.activityName || '').toLowerCase().includes('apel')
         ? 'apel'
@@ -2545,18 +1797,23 @@ async function startServer() {
 
     // Enforce Server Time (Asia/Jakarta)
     const now = new Date();
-    const timeFormatter = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false });
+    const timeFormatter = new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Jakarta',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
     const serverTimeStr = timeFormatter.format(now).replace('.', ':');
-    const dateFormatter = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' });
+    const dateFormatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
     const parts = dateFormatter.formatToParts(now);
-    const serverDateStr = `${parts.find(p => p.type === 'year')?.value}-${parts.find(p => p.type === 'month')?.value}-${parts.find(p => p.type === 'day')?.value}`;
+    const serverDateStr = `${parts.find((p) => p.type === 'year')?.value}-${parts.find((p) => p.type === 'month')?.value}-${parts.find((p) => p.type === 'day')?.value}`;
 
     const newId = Date.now().toString();
-    let photoUrlToSave = data.photoUrl || '';
-    if (photoUrlToSave.length > 49000) {
-      photoUrlToSave = 'Image too large to save in spreadsheet';
-    }
-
     const rowPayload = {
       id: newId,
       nip: data.nip || 'N/A',
@@ -2569,69 +1826,50 @@ async function startServer() {
       coordinates: data.coordinates || '',
       distance: data.distance !== undefined ? String(Math.round(Number(data.distance))) : '0',
       status: data.status || 'Hadir',
-      photoUrl: photoUrlToSave
+      photoUrl: data.photoUrl || '',
     };
 
     try {
-      const existing = await fetchActivityRowsByType(normalizedType);
-      const alreadyChecked = existing.some((r: any) =>
-        String(r.nip) === String(rowPayload.nip) &&
-        r.date === rowPayload.date &&
-        ((rowPayload.activityId && String(r.activityId) === String(rowPayload.activityId)) ||
-          r.activityName === rowPayload.activityName)
+      const existing = fetchActivityRowsByType(normalizedType);
+      const alreadyChecked = existing.some(
+        (r: any) =>
+          String(r.nip) === String(rowPayload.nip) &&
+          r.date === rowPayload.date &&
+          ((rowPayload.activityId && String(r.activityId) === String(rowPayload.activityId)) ||
+            r.activityName === rowPayload.activityName)
       );
 
       if (alreadyChecked) {
         return res.status(400).json({
           success: false,
-          message: `Anda sudah melakukan absensi ${rowPayload.activityName} hari ini.`
+          message: `Anda sudah melakukan absensi ${rowPayload.activityName} hari ini.`,
         });
       }
 
-      if (doc) {
-        const sheet = await getOrCreateSheet(getActivitySheetName(normalizedType), ACTIVITY_HEADERS);
-        if (sheet) {
-          await sheet.addRow(rowPayload);
-          delete cache[getActivityCacheKey(normalizedType)];
-        }
-      } else {
-        const list = normalizedType === 'apel' ? db.apelAttendance : db.senamAttendance;
-        list.push({ ...rowPayload, activityType: normalizedType });
-      }
-
-      res.json({ success: true, id: newId, message: `Absensi ${rowPayload.activityName} berhasil dicatat` });
+      upsertRow(getActivityTableName(normalizedType), rowPayload, 0);
+      res.json({
+        success: true,
+        id: newId,
+        message: `Absensi ${rowPayload.activityName} berhasil dicatat`,
+      });
+      triggerBackgroundSync();
     } catch (error) {
       console.error('Error saving activity attendance:', error);
-      res.status(500).json({ success: false, message: 'Gagal menyimpan absensi kegiatan' });
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan absensi kegiatan' });
     }
   });
 
-  app.delete('/api/activity-attendance/:type/:id', async (req, res) => {
+  app.delete('/api/activity-attendance/:type/:id', (req, res) => {
     const { type, id } = req.params;
     const normalizedType: 'senam' | 'apel' = type === 'apel' ? 'apel' : 'senam';
-    if (doc) {
-      try {
-        const sheet = await getSheet(getActivitySheetName(normalizedType));
-        if (sheet) {
-          const rows = await sheet.getRows();
-          const rowToDelete = rows.find(r => String(r.get('id')) === String(id));
-          if (rowToDelete) {
-            await rowToDelete.delete();
-            delete cache[getActivityCacheKey(normalizedType)];
-          }
-        }
-      } catch (error) {
-        console.error('Error deleting activity attendance:', error);
-        return res.status(500).json({ success: false, message: 'Gagal menghapus data absensi kegiatan' });
-      }
-    } else {
-      if (normalizedType === 'apel') {
-        db.apelAttendance = db.apelAttendance.filter((a: any) => String(a.id) !== String(id));
-      } else {
-        db.senamAttendance = db.senamAttendance.filter((a: any) => String(a.id) !== String(id));
-      }
+    try {
+      deleteRowByPk(getActivityTableName(normalizedType), id, true);
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Data absensi kegiatan berhasil dihapus' });
+    } catch (error) {
+      console.error('Error deleting activity attendance:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus data absensi kegiatan' });
     }
-    res.json({ success: true, message: 'Data absensi kegiatan berhasil dihapus' });
   });
 
   const escapeHtml = (str: string) =>
@@ -2644,44 +1882,24 @@ async function startServer() {
 
   const getCurrentGeneralSettings = async (): Promise<{ appName: string; appLogo: string }> => {
     const fallbackName =
-      String(db.settings?.generalSettings?.appName || db.settings?.appName || 'Absensi Digital').trim() ||
+      String(DEFAULT_SETTINGS.generalSettings?.appName || DEFAULT_SETTINGS.appName || 'Absensi Digital').trim() ||
       'Absensi Digital';
-    const fallbackLogo = String(
-      (db.settings?.generalSettings as Record<string, unknown> | undefined)?.appLogo || ''
-    ).trim();
-    if (doc) {
-      try {
-        const settingsPayload = await getCachedData('settings', async () => {
-          const sheet = await getOrCreateSheet('Settings', ['key', 'value']);
-          if (sheet) {
-            const rows = await sheet.getRows();
-            const settings: Record<string, any> = {};
-            rows.forEach((row) => {
-              try {
-                settings[row.get('key')] = JSON.parse(row.get('value'));
-              } catch {
-                settings[row.get('key')] = row.get('value');
-              }
-            });
-            return settings;
-          }
-          return {};
-        });
-        const configuredName = String(
-          settingsPayload?.generalSettings?.appName || settingsPayload?.appName || ''
-        ).trim();
-        const configuredLogo = String(
-          settingsPayload?.generalSettings?.appLogo || ''
-        ).trim();
-        return {
-          appName: configuredName || fallbackName,
-          appLogo: configuredLogo || fallbackLogo
-        };
-      } catch (error) {
-        console.error('Error reading generalSettings:', error);
-      }
+    try {
+      const settingsPayload = loadAllSettingsFromSqlite();
+      const configuredName = String(
+        settingsPayload?.generalSettings?.appName || settingsPayload?.appName || ''
+      ).trim();
+      const configuredLogo = String(
+        settingsPayload?.generalSettings?.appLogo || ''
+      ).trim();
+      return {
+        appName: configuredName || fallbackName,
+        appLogo: configuredLogo,
+      };
+    } catch (error) {
+      console.error('Error reading generalSettings from SQLite:', error);
     }
-    return { appName: fallbackName, appLogo: fallbackLogo };
+    return { appName: fallbackName, appLogo: '' };
   };
 
   const getAppLogoVersion = (appLogo: string): string => {
@@ -3006,9 +2224,18 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
+
+  const handleShutdown = () => {
+    server.close(() => {
+      closeDatabase();
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', handleShutdown);
+  process.on('SIGINT', handleShutdown);
 }
 
 startServer();

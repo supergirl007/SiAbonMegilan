@@ -34,6 +34,7 @@
     "geolib": "^3.3.14",
     "google-auth-library": "^10.6.2",
     "google-spreadsheet": "^5.2.0",
+    "googleapis": "^191.0.0",
     "jpeg-js": "^0.4.4",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",

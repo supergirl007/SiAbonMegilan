@@ -1,0 +1,462 @@
+import { google, sheets_v4 } from 'googleapis';
+import {
+  SHEET_SCHEMAS,
+  TableName,
+  clearProcessedDeletes,
+  countRows,
+  getPendingDeletes,
+  getPendingRows,
+  markRowsSynced,
+  upsertMany,
+} from '../db/sqlite.js';
+
+const SHEETS_CELL_LIMIT = 49_000;
+const SYNC_INTERVAL_MS = Math.max(15_000, Number(process.env.SHEETS_SYNC_INTERVAL_MS || 90_000));
+
+let sheetsClient: sheets_v4.Sheets | null = null;
+let sheetMetaCache: Map<string, number> | null = null;
+let isSyncing = false;
+let needsAnotherPass = false;
+let workerTimer: NodeJS.Timeout | null = null;
+let debounceTimer: NodeJS.Timeout | null = null;
+
+function getSpreadsheetId(): string {
+  return (process.env.SPREADSHEET_ID || '').trim();
+}
+
+function normalizePrivateKey(raw: string): string {
+  let key = raw.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n');
+  if (key && !key.includes('\n')) {
+    key = key
+      .replace(/-----BEGIN PRIVATE KEY-----/, '-----BEGIN PRIVATE KEY-----\n')
+      .replace(/-----END PRIVATE KEY-----/, '\n-----END PRIVATE KEY-----\n')
+      .replace(/(.{64})/g, '$1\n');
+  }
+  return key;
+}
+
+function getSheetsClient(): sheets_v4.Sheets | null {
+  if (sheetsClient) return sheetsClient;
+  const spreadsheetId = getSpreadsheetId();
+  const clientEmail = (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
+  const rawPrivateKey = process.env.GOOGLE_PRIVATE_KEY || '';
+
+  if (!spreadsheetId || !clientEmail || !rawPrivateKey) {
+    return null;
+  }
+
+  const auth = new google.auth.JWT({
+    email: clientEmail,
+    key: normalizePrivateKey(rawPrivateKey),
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+  sheetsClient = google.sheets({ version: 'v4', auth });
+  return sheetsClient;
+}
+
+function colIndexToLetter(index: number): string {
+  let letter = '';
+  let n = index + 1;
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letter;
+}
+
+function sanitizeForSheet(val: unknown): string {
+  const str = val === undefined || val === null ? '' : String(val);
+  if (str.length > SHEETS_CELL_LIMIT) {
+    return 'Image too large to save in spreadsheet';
+  }
+  return str;
+}
+
+function quoteSheetName(name: string): string {
+  return `'${name.replace(/'/g, "''")}'`;
+}
+
+async function loadSheetMetadata(sheets: sheets_v4.Sheets): Promise<Map<string, number>> {
+  const spreadsheetId = getSpreadsheetId();
+  const res = await sheets.spreadsheets.get({
+    spreadsheetId,
+    fields: 'sheets.properties(sheetId,title)',
+  });
+  const map = new Map<string, number>();
+  for (const s of res.data.sheets || []) {
+    const title = s.properties?.title;
+    const sheetId = s.properties?.sheetId;
+    if (title !== undefined && title !== null && sheetId !== undefined && sheetId !== null) {
+      map.set(title, sheetId);
+    }
+  }
+  sheetMetaCache = map;
+  return map;
+}
+
+async function ensureSheetExists(sheets: sheets_v4.Sheets, table: TableName): Promise<number | null> {
+  const meta = sheetMetaCache || (await loadSheetMetadata(sheets));
+  const existingId = meta.get(table);
+  if (existingId !== undefined) return existingId;
+
+  const spreadsheetId = getSpreadsheetId();
+  const schema = SHEET_SCHEMAS[table];
+  try {
+    const createRes = await sheets.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [{ addSheet: { properties: { title: table } } }],
+      },
+    });
+    const newSheetId = createRes.data.replies?.[0]?.addSheet?.properties?.sheetId;
+    if (newSheetId === undefined || newSheetId === null) {
+      return null;
+    }
+
+    const lastCol = colIndexToLetter(schema.columns.length - 1);
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${quoteSheetName(table)}!A1:${lastCol}1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [[...schema.columns]] },
+    });
+
+    meta.set(table, newSheetId);
+    return newSheetId;
+  } catch (err: any) {
+    console.error(`[SheetsSync] Gagal membuat sheet "${table}":`, err?.message || err);
+    sheetMetaCache = null;
+    return null;
+  }
+}
+
+async function getSheetHeaderMap(
+  sheets: sheets_v4.Sheets,
+  table: TableName
+): Promise<{ headers: string[]; lastCol: string; pkColIdx: number } | null> {
+  const spreadsheetId = getSpreadsheetId();
+  const schema = SHEET_SCHEMAS[table];
+  const expectedCols = [...schema.columns];
+
+  try {
+    const headerRes = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `${quoteSheetName(table)}!1:1`,
+    });
+    const existingHeaders = (headerRes.data.values?.[0] || []).map((h) => String(h || '').trim());
+
+    let headers = existingHeaders.length > 0 ? [...existingHeaders] : [...expectedCols];
+    let headerChanged = existingHeaders.length === 0;
+
+    for (const col of expectedCols) {
+      if (!headers.includes(col)) {
+        headers.push(col);
+        headerChanged = true;
+      }
+    }
+
+    if (headerChanged) {
+      const lastCol = colIndexToLetter(headers.length - 1);
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${quoteSheetName(table)}!A1:${lastCol}1`,
+        valueInputOption: 'RAW',
+        requestBody: { values: [headers] },
+      });
+    }
+
+    const pkColIdx = headers.indexOf(schema.pk);
+    if (pkColIdx === -1) return null;
+
+    return {
+      headers,
+      lastCol: colIndexToLetter(headers.length - 1),
+      pkColIdx,
+    };
+  } catch (err: any) {
+    console.error(`[SheetsSync] Gagal membaca header sheet "${table}":`, err?.message || err);
+    return null;
+  }
+}
+
+/**
+ * One-time hydration: Pull existing data from Google Sheets into SQLite
+ * ONLY for tables that are currently empty.
+ */
+export async function hydrateFromSheetsIfEmpty(): Promise<void> {
+  const sheets = getSheetsClient();
+  if (!sheets) {
+    console.warn('[SheetsSync] Env Google Sheets belum lengkap — berjalan dengan SQLite lokal saja.');
+    return;
+  }
+
+  let meta: Map<string, number>;
+  try {
+    meta = await loadSheetMetadata(sheets);
+  } catch (err: any) {
+    console.error('[SheetsSync] Tidak dapat terhubung ke Google Sheets saat startup:', err?.message || err);
+    return;
+  }
+
+  const spreadsheetId = getSpreadsheetId();
+  const tableNames = Object.keys(SHEET_SCHEMAS) as TableName[];
+
+  for (const table of tableNames) {
+    try {
+      if (countRows(table) > 0) continue;
+      if (!meta.has(table)) continue;
+
+      const schema = SHEET_SCHEMAS[table];
+      const res = await sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: quoteSheetName(table),
+      });
+
+      const rows = res.data.values || [];
+      if (rows.length <= 1) continue;
+
+      const headers = rows[0].map((h) => String(h || '').trim());
+      const mappedRows: Record<string, unknown>[] = [];
+
+      for (const rowValues of rows.slice(1)) {
+        const obj: Record<string, unknown> = {};
+        headers.forEach((header, idx) => {
+          if ((schema.columns as readonly string[]).includes(header)) {
+            obj[header] = rowValues[idx] ?? '';
+          }
+        });
+        if (String(obj[schema.pk] || '').trim()) {
+          mappedRows.push(obj);
+        }
+      }
+
+      if (mappedRows.length > 0) {
+        const inserted = upsertMany(table, mappedRows, 1);
+        console.log(`[SheetsSync] Hydrated ${inserted} baris dari sheet "${table}" ke SQLite.`);
+      }
+    } catch (err: any) {
+      console.error(`[SheetsSync] Gagal hydrate tabel "${table}":`, err?.message || err);
+    }
+  }
+}
+
+async function processPendingDeletes(sheets: sheets_v4.Sheets): Promise<void> {
+  const pendingDeletes = getPendingDeletes(200);
+  if (pendingDeletes.length === 0) return;
+
+  const spreadsheetId = getSpreadsheetId();
+  const byTable = new Map<TableName, { id: number; pkValue: string }[]>();
+
+  for (const del of pendingDeletes) {
+    if (!(del.table_name in SHEET_SCHEMAS)) {
+      clearProcessedDeletes([del.id]);
+      continue;
+    }
+    const table = del.table_name as TableName;
+    const list = byTable.get(table) || [];
+    list.push({ id: del.id, pkValue: del.pk_value });
+    byTable.set(table, list);
+  }
+
+  for (const [table, items] of byTable.entries()) {
+    const meta = sheetMetaCache || (await loadSheetMetadata(sheets));
+    const sheetId = meta.get(table);
+    if (sheetId === undefined) {
+      // Sheet does not exist, nothing to delete remotely
+      clearProcessedDeletes(items.map((i) => i.id));
+      continue;
+    }
+
+    const headerInfo = await getSheetHeaderMap(sheets, table);
+    if (!headerInfo) continue;
+
+    const pkColLetter = colIndexToLetter(headerInfo.pkColIdx);
+    try {
+      const pkRes = await sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: `${quoteSheetName(table)}!${pkColLetter}2:${pkColLetter}`,
+      });
+      const pkValues = pkRes.data.values || [];
+      const rowIndexesToDelete = new Set<number>();
+
+      const targetPks = new Set(items.map((i) => String(i.pkValue).trim()));
+      pkValues.forEach((cell, idx) => {
+        const val = String(cell?.[0] || '').trim();
+        if (val && targetPks.has(val)) {
+          rowIndexesToDelete.add(idx + 1); // 0-based index in sheet (row 2 = index 1)
+        }
+      });
+
+      if (rowIndexesToDelete.size > 0) {
+        const sortedDesc = Array.from(rowIndexesToDelete).sort((a, b) => b - a);
+        const requests = sortedDesc.map((rowIdx) => ({
+          deleteDimension: {
+            range: {
+              sheetId,
+              dimension: 'ROWS',
+              startIndex: rowIdx,
+              endIndex: rowIdx + 1,
+            },
+          },
+        }));
+
+        await sheets.spreadsheets.batchUpdate({
+          spreadsheetId,
+          requestBody: { requests },
+        });
+      }
+
+      clearProcessedDeletes(items.map((i) => i.id));
+    } catch (err: any) {
+      console.error(`[SheetsSync] Gagal sync delete tabel "${table}" (akan di-retry):`, err?.message || err);
+    }
+  }
+}
+
+/**
+ * Push all SQLite rows with sync_status = 0 and queued deletes to Google Sheets.
+ * Preserves existing column orders and sheet names.
+ */
+export async function syncPendingToSheets(): Promise<void> {
+  if (isSyncing) {
+    needsAnotherPass = true;
+    return;
+  }
+
+  const sheets = getSheetsClient();
+  if (!sheets) return;
+
+  isSyncing = true;
+  try {
+    do {
+      needsAnotherPass = false;
+
+      await processPendingDeletes(sheets);
+
+      const tableNames = Object.keys(SHEET_SCHEMAS) as TableName[];
+      const spreadsheetId = getSpreadsheetId();
+
+      for (const table of tableNames) {
+        const pendingRows = getPendingRows(table, 200);
+        if (pendingRows.length === 0) continue;
+
+        const sheetId = await ensureSheetExists(sheets, table);
+        if (sheetId === null) continue;
+
+        const headerInfo = await getSheetHeaderMap(sheets, table);
+        if (!headerInfo) continue;
+
+        const { headers, lastCol, pkColIdx } = headerInfo;
+        const schema = SHEET_SCHEMAS[table];
+        const pkColLetter = colIndexToLetter(pkColIdx);
+
+        const existingPkToRowNum = new Map<string, number>();
+        try {
+          const pkRes = await sheets.spreadsheets.values.get({
+            spreadsheetId,
+            range: `${quoteSheetName(table)}!${pkColLetter}2:${pkColLetter}`,
+          });
+          const pkValues = pkRes.data.values || [];
+          pkValues.forEach((cell, i) => {
+            const val = String(cell?.[0] || '').trim();
+            if (val) existingPkToRowNum.set(val, i + 2);
+          });
+        } catch (err: any) {
+          console.error(`[SheetsSync] Gagal membaca PK sheet "${table}":`, err?.message || err);
+          continue;
+        }
+
+        const updateData: sheets_v4.Schema$ValueRange[] = [];
+        const appendValues: string[][] = [];
+        const syncedItems: { pk: string; updatedAt: string }[] = [];
+
+        for (const row of pendingRows) {
+          const pkVal = String(row[schema.pk] || '').trim();
+          const updatedAt = String(row.updated_at || '');
+          if (!pkVal) continue;
+
+          // Map strictly by existing sheet header order to preserve existing columns
+          const rowValues = headers.map((colName) => {
+            if ((schema.columns as readonly string[]).includes(colName)) {
+              return sanitizeForSheet(row[colName]);
+            }
+            return '';
+          });
+
+          const existingRowNum = existingPkToRowNum.get(pkVal);
+          if (existingRowNum) {
+            updateData.push({
+              range: `${quoteSheetName(table)}!A${existingRowNum}:${lastCol}${existingRowNum}`,
+              values: [rowValues],
+            });
+          } else {
+            appendValues.push(rowValues);
+          }
+
+          syncedItems.push({ pk: pkVal, updatedAt });
+        }
+
+        try {
+          if (updateData.length > 0) {
+            await sheets.spreadsheets.values.batchUpdate({
+              spreadsheetId,
+              requestBody: {
+                valueInputOption: 'USER_ENTERED',
+                data: updateData,
+              },
+            });
+          }
+          if (appendValues.length > 0) {
+            await sheets.spreadsheets.values.append({
+              spreadsheetId,
+              range: `${quoteSheetName(table)}!A1:${lastCol}`,
+              valueInputOption: 'USER_ENTERED',
+              insertDataOption: 'INSERT_ROWS',
+              requestBody: { values: appendValues },
+            });
+          }
+
+          markRowsSynced(table, syncedItems);
+          console.log(`[SheetsSync] Synced ${syncedItems.length} baris dari "${table}" ke Sheets.`);
+        } catch (err: any) {
+          // Leave sync_status = 0 so the interval worker retries automatically
+          console.error(`[SheetsSync] Gagal push tabel "${table}" (akan di-retry):`, err?.message || err);
+        }
+      }
+    } while (needsAnotherPass);
+  } finally {
+    isSyncing = false;
+  }
+}
+
+/**
+ * Trigger a non-blocking background sync shortly after a SQLite write.
+ * Debounces bursts (150ms) so bulk updates coalesce into a single Sheets sync cycle.
+ */
+export function triggerBackgroundSync(): void {
+  if (!getSheetsClient()) return;
+  if (debounceTimer) return;
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null;
+    syncPendingToSheets().catch((err) => {
+      console.error('[SheetsSync] Background sync error:', err?.message || err);
+    });
+  }, 150);
+  debounceTimer.unref();
+}
+
+/**
+ * Start periodic retry worker (default every 90 seconds).
+ */
+export function startSheetsSyncWorker(): void {
+  if (workerTimer) return;
+  if (!getSheetsClient()) return;
+  workerTimer = setInterval(() => {
+    syncPendingToSheets().catch((err) => {
+      console.error('[SheetsSync] Periodic sync error:', err?.message || err);
+    });
+  }, SYNC_INTERVAL_MS);
+  workerTimer.unref();
+  console.log(`[SheetsSync] Worker aktif (interval ${Math.round(SYNC_INTERVAL_MS / 1000)} detik).`);
+}
