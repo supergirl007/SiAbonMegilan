@@ -4,9 +4,17 @@ import {
   TableName,
   clearProcessedDeletes,
   countRows,
+  ensureOfficeColumns,
+  getOfficeColumnName,
   getPendingDeletes,
   getPendingRows,
+  getRowByPk,
+  getSortedOfficeColumns,
+  getTableColumns,
+  isOfficeColumn,
   markRowsSynced,
+  splitOfficeRow,
+  updateRowFields,
   upsertMany,
 } from '../db/sqlite.js';
 
@@ -133,11 +141,12 @@ async function ensureSheetExists(sheets: sheets_v4.Sheets, table: TableName): Pr
 
 async function getSheetHeaderMap(
   sheets: sheets_v4.Sheets,
-  table: TableName
+  table: TableName,
+  extraRequiredCols: string[] = []
 ): Promise<{ headers: string[]; lastCol: string; pkColIdx: number } | null> {
   const spreadsheetId = getSpreadsheetId();
   const schema = SHEET_SCHEMAS[table];
-  const expectedCols = [...schema.columns];
+  const expectedCols = Array.from(new Set([...getTableColumns(table), ...extraRequiredCols]));
 
   try {
     const headerRes = await sheets.spreadsheets.values.get({
@@ -146,9 +155,18 @@ async function getSheetHeaderMap(
     });
     const existingHeaders = (headerRes.data.values?.[0] || []).map((h) => String(h || '').trim());
 
-    let headers = existingHeaders.length > 0 ? [...existingHeaders] : [...expectedCols];
+    // Keep SQLite aware of any extra officeN headers already present on the sheet
+    if (table === 'Users' || table === 'Employees') {
+      const sheetExtraOffices = existingHeaders.filter((h) => /^office([3-9]|[1-9]\d+)$/.test(h));
+      if (sheetExtraOffices.length > 0) {
+        ensureOfficeColumns(table, sheetExtraOffices);
+      }
+    }
+
+    const headers = existingHeaders.length > 0 ? [...existingHeaders] : [...expectedCols];
     let headerChanged = existingHeaders.length === 0;
 
+    // Append missing columns strictly at the right edge to never shift existing columns
     for (const col of expectedCols) {
       if (!headers.includes(col)) {
         headers.push(col);
@@ -217,18 +235,32 @@ export async function hydrateFromSheetsIfEmpty(): Promise<void> {
       if (rows.length <= 1) continue;
 
       const headers = rows[0].map((h) => String(h || '').trim());
+      if (table === 'Users' || table === 'Employees') {
+        const sheetExtraOffices = headers.filter((h) => /^office([3-9]|[1-9]\d+)$/.test(h));
+        if (sheetExtraOffices.length > 0) ensureOfficeColumns(table, sheetExtraOffices);
+      }
+
+      const tableCols = getTableColumns(table);
       const mappedRows: Record<string, unknown>[] = [];
 
       for (const rowValues of rows.slice(1)) {
         const obj: Record<string, unknown> = {};
         headers.forEach((header, idx) => {
-          if ((schema.columns as readonly string[]).includes(header)) {
+          if (tableCols.includes(header) || ((table === 'Users' || table === 'Employees') && isOfficeColumn(header))) {
             obj[header] = rowValues[idx] ?? '';
           }
         });
-        if (String(obj[schema.pk] || '').trim()) {
-          mappedRows.push(obj);
+        if (!String(obj[schema.pk] || '').trim()) continue;
+
+        if (table === 'Users' || table === 'Employees') {
+          const split = splitOfficeRow(obj, headers.filter(isOfficeColumn));
+          if (split.hasDelimitedValue) {
+            ensureOfficeColumns(table, split.maxSlot);
+            Object.assign(obj, split.fields);
+          }
         }
+
+        mappedRows.push(obj);
       }
 
       if (mappedRows.length > 0) {
@@ -239,6 +271,165 @@ export async function hydrateFromSheetsIfEmpty(): Promise<void> {
       console.error(`[SheetsSync] Gagal hydrate tabel "${table}":`, err?.message || err);
     }
   }
+}
+
+export interface SheetOfficeMigrationStats {
+  sheet: 'Users' | 'Employees';
+  scanned: number;
+  migrated: number;
+  headersAdded: string[];
+  skipped?: boolean;
+}
+
+/**
+ * One-time idempotent migration for Google Sheets (Users & Employees):
+ * - Maps columns dynamically by header name (never hardcoded index).
+ * - Preserves all existing columns and their order intact.
+ * - Appends new office columns (office3, office4, ...) strictly at the right end.
+ * - Updates ONLY the office cells of rows containing '||', leaving all other
+ *   columns and rows completely untouched.
+ */
+export async function migrateDelimitedOfficesInSheets(dryRun = false): Promise<SheetOfficeMigrationStats[]> {
+  const sheets = getSheetsClient();
+  if (!sheets) return [];
+
+  const spreadsheetId = getSpreadsheetId();
+  let meta: Map<string, number>;
+  try {
+    meta = sheetMetaCache || (await loadSheetMetadata(sheets));
+  } catch (err: any) {
+    console.error('[SheetsMigration] Tidak dapat terhubung ke Google Sheets:', err?.message || err);
+    return [];
+  }
+
+  const results: SheetOfficeMigrationStats[] = [];
+
+  for (const sheetName of ['Users', 'Employees'] as const) {
+    if (!meta.has(sheetName)) {
+      results.push({ sheet: sheetName, scanned: 0, migrated: 0, headersAdded: [], skipped: true });
+      continue;
+    }
+
+    try {
+      const res = await sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: quoteSheetName(sheetName),
+      });
+      const rows = res.data.values || [];
+      if (rows.length <= 1) {
+        results.push({ sheet: sheetName, scanned: 0, migrated: 0, headersAdded: [] });
+        continue;
+      }
+
+      const headers = rows[0].map((h) => String(h || '').trim());
+      const pkColIdx = headers.indexOf('id');
+      if (pkColIdx === -1) {
+        results.push({ sheet: sheetName, scanned: rows.length - 1, migrated: 0, headersAdded: [], skipped: true });
+        continue;
+      }
+
+      const existingOfficeCols = getSortedOfficeColumns(headers);
+      let maxNeededSlot = 3;
+      const pendingRows: {
+        sheetRowNum: number;
+        pkVal: string;
+        fields: Record<string, string>;
+      }[] = [];
+
+      for (let i = 1; i < rows.length; i++) {
+        const rowVals = rows[i] || [];
+        const obj: Record<string, unknown> = {};
+        for (const col of existingOfficeCols) {
+          const idx = headers.indexOf(col);
+          obj[col] = idx >= 0 ? rowVals[idx] ?? '' : '';
+        }
+
+        const split = splitOfficeRow(obj, existingOfficeCols);
+        if (!split.hasDelimitedValue) continue;
+
+        if (split.maxSlot > maxNeededSlot) maxNeededSlot = split.maxSlot;
+        const pkVal = String(rowVals[pkColIdx] || '').trim();
+        pendingRows.push({
+          sheetRowNum: i + 1, // 1-based sheet row (row 2 = index 1)
+          pkVal,
+          fields: split.fields,
+        });
+      }
+
+      // Compute any missing office3, office4, ... columns to append at the right edge
+      const updatedHeaders = [...headers];
+      const headersAdded: string[] = [];
+      for (let slot = 3; slot <= maxNeededSlot; slot++) {
+        const colName = getOfficeColumnName(slot);
+        if (!updatedHeaders.includes(colName)) {
+          updatedHeaders.push(colName);
+          headersAdded.push(colName);
+        }
+      }
+
+      if (!dryRun) {
+        if (headersAdded.length > 0) {
+          const lastCol = colIndexToLetter(updatedHeaders.length - 1);
+          await sheets.spreadsheets.values.update({
+            spreadsheetId,
+            range: `${quoteSheetName(sheetName)}!A1:${lastCol}1`,
+            valueInputOption: 'RAW',
+            requestBody: { values: [updatedHeaders] },
+          });
+          ensureOfficeColumns(sheetName, maxNeededSlot);
+        }
+
+        if (pendingRows.length > 0) {
+          const dataUpdates: sheets_v4.Schema$ValueRange[] = [];
+
+          for (const item of pendingRows) {
+            // Update ONLY the office* cells of this row (never touch email, gender, cluster, unit, password, etc.)
+            for (const [colName, val] of Object.entries(item.fields)) {
+              const colIdx = updatedHeaders.indexOf(colName);
+              if (colIdx === -1) continue;
+              const colLetter = colIndexToLetter(colIdx);
+              dataUpdates.push({
+                range: `${quoteSheetName(sheetName)}!${colLetter}${item.sheetRowNum}`,
+                values: [[val]],
+              });
+            }
+          }
+
+          await sheets.spreadsheets.values.batchUpdate({
+            spreadsheetId,
+            requestBody: {
+              valueInputOption: 'RAW',
+              data: dataUpdates,
+            },
+          });
+
+          // Mirror the clean split columns into SQLite so both remain synchronized
+          for (const item of pendingRows) {
+            if (item.pkVal && getRowByPk(sheetName, item.pkVal)) {
+              updateRowFields(sheetName, item.pkVal, item.fields, 1);
+            }
+          }
+
+          console.log(
+            `[SheetsMigration] Split '||' pada ${pendingRows.length} baris di sheet "${sheetName}"` +
+              (headersAdded.length > 0 ? ` (header baru: ${headersAdded.join(', ')})` : '')
+          );
+        }
+      }
+
+      results.push({
+        sheet: sheetName,
+        scanned: rows.length - 1,
+        migrated: pendingRows.length,
+        headersAdded,
+      });
+    } catch (err: any) {
+      console.error(`[SheetsMigration] Gagal migrate sheet "${sheetName}":`, err?.message || err);
+      results.push({ sheet: sheetName, scanned: 0, migrated: 0, headersAdded: [], skipped: true });
+    }
+  }
+
+  return results;
 }
 
 async function processPendingDeletes(sheets: sheets_v4.Sheets): Promise<void> {
@@ -376,9 +567,10 @@ export async function syncPendingToSheets(): Promise<void> {
           const updatedAt = String(row.updated_at || '');
           if (!pkVal) continue;
 
+          const tableCols = getTableColumns(table);
           // Map strictly by existing sheet header order to preserve existing columns
           const rowValues = headers.map((colName) => {
-            if ((schema.columns as readonly string[]).includes(colName)) {
+            if (tableCols.includes(colName)) {
               return sanitizeForSheet(row[colName]);
             }
             return '';

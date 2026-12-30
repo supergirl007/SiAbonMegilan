@@ -22,13 +22,14 @@ export default function AdminEmployees() {
   };
 
   // State for Employees
-  const [employees, setEmployees] = useState<{id: string, name: string, nip: string, office: string, office2?: string, office3?: string, email: string, password?: string, gender?: string, cluster?: string, unit?: string}[]>([]);
+  const [employees, setEmployees] = useState<{id: string, name: string, nip: string, office: string, office2?: string, office3?: string, offices?: string[], email: string, password?: string, gender?: string, cluster?: string, unit?: string, [key: string]: any}[]>([]);
   const [isAddEmployeeOpen, setIsAddEmployeeOpen] = useState(false);
   const [newEmpName, setNewEmpName] = useState("");
   const [newEmpNip, setNewEmpNip] = useState("");
   const [newEmpOffice, setNewEmpOffice] = useState("");
   const [newEmpOffice2, setNewEmpOffice2] = useState("");
   const [newEmpOffice3, setNewEmpOffice3] = useState("");
+  const [newEmpExtraOffices, setNewEmpExtraOffices] = useState<string[]>([]);
   const [newEmpEmail, setNewEmpEmail] = useState("");
   const [newEmpGender, setNewEmpGender] = useState("");
   const [newEmpCluster, setNewEmpCluster] = useState("");
@@ -197,13 +198,24 @@ export default function AdminEmployees() {
 
   const handleAddEmployee = async () => {
     if (newEmpName && newEmpNip && newEmpOffice && newEmpEmail && newEmpGender && newEmpCluster && newEmpUnit) {
+      const cleanOffice2 = newEmpOffice2 === "none" ? "" : newEmpOffice2;
+      const cleanOffice3 = newEmpOffice3 === "none" ? "" : newEmpOffice3;
+      const cleanExtras = newEmpExtraOffices.map((o) => (o === "none" ? "" : o));
+      const extraPayload: Record<string, string> = {};
+      cleanExtras.forEach((val, idx) => {
+        extraPayload[`office${idx + 4}`] = val;
+      });
+      const officesList = [newEmpOffice, cleanOffice2, cleanOffice3, ...cleanExtras].filter(Boolean);
+
       const newEmployee = {
         id: Date.now().toString(),
         name: newEmpName,
         nip: newEmpNip,
         office: newEmpOffice,
-        office2: newEmpOffice2 === "none" ? "" : newEmpOffice2,
-        office3: newEmpOffice3 === "none" ? "" : newEmpOffice3,
+        office2: cleanOffice2,
+        office3: cleanOffice3,
+        ...extraPayload,
+        offices: officesList,
         email: newEmpEmail,
         gender: newEmpGender,
         cluster: newEmpCluster,
@@ -232,6 +244,7 @@ export default function AdminEmployees() {
           setNewEmpOffice("");
           setNewEmpOffice2("");
           setNewEmpOffice3("");
+          setNewEmpExtraOffices([]);
           setNewEmpEmail("");
           setNewEmpGender("");
           setNewEmpCluster("");
@@ -328,20 +341,42 @@ export default function AdminEmployees() {
         const worksheet = workbook.Sheets[firstSheetName];
         const jsonData = XLSX.utils.sheet_to_json(worksheet) as any[];
 
-        // Expected headers mapping (adjust as needed based on Excel format)
-        // name, nip, office, office2, office3, email, gender, cluster, unit
-        const formattedEmployees = jsonData.map((row, index) => ({
-          id: (Date.now() + index).toString(),
-          name: row.Nama || row.name || "",
-          nip: String(row.NIP || row.nip || ""),
-          office: row.Kantor || row.office || "",
-          office2: row.Kantor2 || row.office2 || "",
-          office3: row.Kantor3 || row.office3 || "",
-          email: row.Email || row.email || "",
-          gender: row.Gender || row.gender || row["Jenis Kelamin"] || "",
-          cluster: row.Klaster || row.cluster || "",
-          unit: row.Unit || row.unit || ""
-        })).filter(emp => emp.name && emp.nip);
+        // Expected headers mapping (supports Kantor, Kantor2, Kantor3, Kantor4, ... or office, office2, ...)
+        const formattedEmployees = jsonData.map((row, index) => {
+          const extraOfficeFields: Record<string, string> = {};
+          const officesArr: string[] = [];
+          const o1 = String(row.Kantor ?? row.office ?? "").trim();
+          const o2 = String(row.Kantor2 ?? row.office2 ?? "").trim();
+          const o3 = String(row.Kantor3 ?? row.office3 ?? "").trim();
+          if (o1) officesArr.push(o1);
+          if (o2) officesArr.push(o2);
+          if (o3) officesArr.push(o3);
+          for (const key of Object.keys(row)) {
+            const match = key.match(/^(?:Kantor|office)(\d+)$/i);
+            if (match) {
+              const slot = parseInt(match[1], 10);
+              if (slot >= 4) {
+                const val = String(row[key] ?? "").trim();
+                extraOfficeFields[`office${slot}`] = val;
+                if (val) officesArr.push(val);
+              }
+            }
+          }
+          return {
+            id: (Date.now() + index).toString(),
+            name: row.Nama || row.name || "",
+            nip: String(row.NIP || row.nip || ""),
+            office: o1,
+            office2: o2,
+            office3: o3,
+            ...extraOfficeFields,
+            offices: officesArr,
+            email: row.Email || row.email || "",
+            gender: row.Gender || row.gender || row["Jenis Kelamin"] || "",
+            cluster: row.Klaster || row.cluster || "",
+            unit: row.Unit || row.unit || ""
+          };
+        }).filter(emp => emp.name && emp.nip);
 
         if (formattedEmployees.length === 0) {
           toast.error("Tidak ada data valid yang ditemukan (Minimal perlukan Nama dan NIP)");
@@ -936,6 +971,45 @@ export default function AdminEmployees() {
                         </SelectContent>
                       </Select>
                     </div>
+                    {newEmpExtraOffices.map((val, idx) => (
+                      <div key={`emp-extra-${idx}`} className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <Label htmlFor={`emp-office${idx + 4}`}>Alamat Kantor {idx + 4} (Opsional)</Label>
+                          <button
+                            type="button"
+                            onClick={() => setNewEmpExtraOffices((prev) => prev.filter((_, i) => i !== idx))}
+                            className="text-xs text-red-500 hover:underline"
+                          >
+                            Hapus
+                          </button>
+                        </div>
+                        <Select
+                          value={val}
+                          onValueChange={(nextVal) =>
+                            setNewEmpExtraOffices((prev) => prev.map((item, i) => (i === idx ? nextVal : item)))
+                          }
+                        >
+                          <SelectTrigger id={`emp-office${idx + 4}`}>
+                            <SelectValue placeholder={`Pilih Alamat Kantor ${idx + 4}`} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="none">Tidak Ada</SelectItem>
+                            {locations.map(loc => (
+                              <SelectItem key={`emp-loc${idx + 4}-${loc.id}`} value={loc.desa}>{loc.desa}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    ))}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setNewEmpExtraOffices((prev) => [...prev, ""])}
+                      className="w-full"
+                    >
+                      + Tambah Alamat Kantor Lainnya
+                    </Button>
                     <div className="space-y-2">
                       <Label htmlFor="emp-email">Email</Label>
                       <Input 
@@ -988,7 +1062,20 @@ export default function AdminEmployees() {
                           <TableCell>{emp.unit || "-"}</TableCell>
                           <TableCell>{emp.office}</TableCell>
                           <TableCell>{emp.office2 || "-"}</TableCell>
-                          <TableCell>{emp.office3 || "-"}</TableCell>
+                          <TableCell>
+                            {(() => {
+                              const extras = Array.isArray(emp.offices)
+                                ? emp.offices.slice(3).filter(Boolean)
+                                : [];
+                              if (extras.length > 0 && emp.office3) {
+                                return `${emp.office3}, ${extras.join(', ')}`;
+                              }
+                              if (extras.length > 0) {
+                                return extras.join(', ');
+                              }
+                              return emp.office3 || "-";
+                            })()}
+                          </TableCell>
                           <TableCell>{emp.email}</TableCell>
                           <TableCell className="text-right">
                             <Button

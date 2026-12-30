@@ -11,16 +11,24 @@ import {
   closeDatabase,
   countRows,
   deleteRowByPk,
+  ensureOfficeColumns,
   findRowBy,
   getAllRows,
   getDbPath,
+  getOfficeColumnName,
+  getOfficeColumnSlot,
   getRowByPk,
+  getSortedOfficeColumns,
+  migrateDelimitedOfficesInSqlite,
+  normalizeOfficeValue,
+  splitOfficeRow,
   updateRowFields,
   upsertMany,
   upsertRow,
 } from './db/sqlite.js';
 import {
   hydrateFromSheetsIfEmpty,
+  migrateDelimitedOfficesInSheets,
   startSheetsSyncWorker,
   triggerBackgroundSync,
 } from './services/sheetsSync.js';
@@ -150,35 +158,119 @@ async function startServer() {
     };
   }
 
-  const EXTRA_OFFICE_DELIMITER = ' || ';
+  /**
+   * Builds normalized separate-column office fields (office, office2, office3, ...)
+   * from either an `offices` array OR individual body fields (office/desa, office2, office3, ...).
+   * Never joins multiple offices with '||'.
+   */
+  function buildOfficeFields(input: Record<string, any>): {
+    fields: Record<string, string>;
+    offices: string[];
+    maxSlot: number;
+  } {
+    const fields: Record<string, string> = {};
 
-  function normalizeOfficeValue(val: unknown): string {
-    const clean = String(val || '').trim();
-    return clean.toLowerCase() === 'none' ? '' : clean;
-  }
+    if (Array.isArray(input?.offices)) {
+      const cleanList = input.offices.map(normalizeOfficeValue);
+      while (cleanList.length > 0 && !cleanList[cleanList.length - 1]) {
+        cleanList.pop();
+      }
+      const maxSlot = Math.max(3, cleanList.length);
+      for (let slot = 1; slot <= maxSlot; slot++) {
+        fields[getOfficeColumnName(slot)] = cleanList[slot - 1] ?? '';
+      }
+      return {
+        fields,
+        offices: cleanList.filter(Boolean),
+        maxSlot,
+      };
+    }
 
-  function splitExtraOffices(rawOffice2?: unknown): { office2: string; office3: string } {
-    const raw = String(rawOffice2 || '').trim();
-    if (!raw) return { office2: '', office3: '' };
-    const parts = raw.split(/\s*\|\|\s*/);
+    // Read individual office/desa/office2/office3/office4... fields
+    const rawBySlot = new Map<number, string>();
+    if (input?.office !== undefined || input?.desa !== undefined) {
+      rawBySlot.set(1, normalizeOfficeValue(input.office ?? input.desa));
+    }
+    for (const key of Object.keys(input || {})) {
+      const match = key.match(/^office(\d+)$/i);
+      if (match) {
+        const slot = parseInt(match[1], 10);
+        if (slot >= 1) rawBySlot.set(slot, normalizeOfficeValue(input[key]));
+      }
+    }
+
+    const tempCols = Array.from(rawBySlot.keys())
+      .sort((a, b) => a - b)
+      .map(getOfficeColumnName);
+    const tempObj: Record<string, unknown> = {};
+    for (const [slot, val] of rawBySlot.entries()) {
+      tempObj[getOfficeColumnName(slot)] = val;
+    }
+
+    // Safety net: if a caller ever passes a '||' string, expand cleanly into separate columns
+    const split = splitOfficeRow(tempObj, tempCols.length > 0 ? tempCols : ['office', 'office2', 'office3']);
+    const maxSlot = Math.max(3, split.maxSlot);
+    for (let slot = 1; slot <= maxSlot; slot++) {
+      const col = getOfficeColumnName(slot);
+      fields[col] = split.fields[col] ?? '';
+    }
     return {
-      office2: normalizeOfficeValue(parts[0] || ''),
-      office3: normalizeOfficeValue(parts[1] || ''),
+      fields,
+      offices: split.offices,
+      maxSlot,
     };
   }
 
-  function packExtraOffices(office2?: unknown, office3?: unknown): string {
-    const clean2 = normalizeOfficeValue(office2);
-    const clean3 = normalizeOfficeValue(office3);
-    if (clean2 && clean3) return `${clean2}${EXTRA_OFFICE_DELIMITER}${clean3}`;
-    if (clean3) return `${EXTRA_OFFICE_DELIMITER}${clean3}`;
-    return clean2;
+  /**
+   * Serializes separate office columns from one or two rows (primary + optional fallback)
+   * into { office, office2, office3, ..., offices: string[] }.
+   */
+  function serializeOfficeFields(
+    primaryRow: Record<string, string> | undefined,
+    fallbackRow?: Record<string, string> | undefined
+  ): Record<string, any> & { office: string; office2: string; office3: string; offices: string[] } {
+    const allCols = new Set<string>(['office', 'office2', 'office3']);
+    for (const row of [primaryRow, fallbackRow]) {
+      if (!row) continue;
+      for (const col of getSortedOfficeColumns(Object.keys(row))) {
+        allCols.add(col);
+      }
+    }
+
+    const sortedCols = Array.from(allCols).sort((a, b) => getOfficeColumnSlot(a) - getOfficeColumnSlot(b));
+    const result: Record<string, any> = {
+      office: '',
+      office2: '',
+      office3: '',
+      offices: [] as string[],
+    };
+    const seen = new Set<string>();
+
+    for (const col of sortedCols) {
+      const primaryVal = primaryRow ? normalizeOfficeValue(primaryRow[col]) : '';
+      const fallbackVal = fallbackRow ? normalizeOfficeValue(fallbackRow[col]) : '';
+      const resolved = primaryVal || fallbackVal;
+      result[col] = resolved;
+      if (resolved) {
+        const lower = resolved.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          result.offices.push(resolved);
+        }
+      }
+    }
+
+    return result as Record<string, any> & { office: string; office2: string; office3: string; offices: string[] };
   }
 
   console.log(`[SQLite] Primary persistent database ready at: ${getDbPath()}`);
 
   // One-time hydration from Google Sheets into SQLite ONLY for empty tables
   await hydrateFromSheetsIfEmpty();
+
+  // One-time idempotent migrations to split any legacy '||' office strings into separate columns
+  migrateDelimitedOfficesInSqlite(false);
+  await migrateDelimitedOfficesInSheets(false);
 
   function getEnvInitialAdmin() {
     const nip = (process.env.INITIAL_ADMIN_NIP || '').trim();
@@ -259,6 +351,7 @@ async function startServer() {
               unit: '',
               office: envUser.office,
               office2: '',
+              office3: '',
             },
             0
           );
@@ -275,6 +368,7 @@ async function startServer() {
               nip: envUser.nip,
               office: envUser.office,
               office2: '',
+              office3: '',
               email: envUser.email,
               gender: '',
               cluster: '',
@@ -376,17 +470,14 @@ async function startServer() {
       }
 
       const employees = getAllRows('Employees').map((row) => {
-        const empExtras = splitExtraOffices(row.office2);
         const userRow = userByNip.get(String(row.nip || '').trim());
-        const userExtras = userRow ? splitExtraOffices(userRow.office2) : { office2: '', office3: '' };
+        const officeData = serializeOfficeFields(row, userRow);
 
         return {
           id: row.id,
           name: row.name,
           nip: row.nip,
-          office: row.office || userRow?.office || '',
-          office2: empExtras.office2 || userExtras.office2,
-          office3: empExtras.office3 || userExtras.office3,
+          ...officeData,
           email: row.email,
           gender: row.gender,
           cluster: row.cluster,
@@ -407,14 +498,13 @@ async function startServer() {
     const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
     const rawPassword = String(employee.password || defaultPwd || '').trim();
     const hashedPassword = rawPassword ? hashPassword(rawPassword) : '';
-    const packedOffice2 =
-      employee.office3 !== undefined
-        ? packExtraOffices(employee.office2, employee.office3)
-        : normalizeOfficeValue(employee.office2);
-    const cleanOffice = normalizeOfficeValue(employee.office);
+    const { fields: officeFields, maxSlot } = buildOfficeFields(employee);
     const cleanNip = String(employee.nip || '').trim();
 
     try {
+      ensureOfficeColumns('Employees', maxSlot);
+      ensureOfficeColumns('Users', maxSlot);
+
       const id = employee.id ? String(employee.id) : Date.now().toString();
       upsertRow(
         'Employees',
@@ -422,8 +512,7 @@ async function startServer() {
           id,
           name: employee.name || '',
           nip: cleanNip,
-          office: cleanOffice,
-          office2: packedOffice2,
+          ...officeFields,
           email: employee.email || '',
           gender: employee.gender || '',
           cluster: employee.cluster || '',
@@ -435,19 +524,17 @@ async function startServer() {
         0
       );
 
-      // Sync office addresses if a matching Users account already exists
+      // Sync separate office columns to matching Users account if it exists
       if (cleanNip) {
         const userRow = findRowBy('Users', 'nip', cleanNip);
         if (userRow) {
-          updateRowFields(
-            'Users',
-            userRow.id,
-            {
-              office: cleanOffice || userRow.office || '',
-              office2: packedOffice2 || userRow.office2 || '',
-            },
-            0
-          );
+          const userOfficePatch: Record<string, string> = {};
+          for (const [col, val] of Object.entries(officeFields)) {
+            if (val) userOfficePatch[col] = val;
+          }
+          if (Object.keys(userOfficePatch).length > 0) {
+            updateRowFields('Users', userRow.id, userOfficePatch, 0);
+          }
         }
       }
 
@@ -473,18 +560,17 @@ async function startServer() {
 
     const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
     const baseTime = Date.now();
+    let maxSlotNeeded = 3;
+
     const preparedEmployees = employeesData.map((emp: any, idx: number) => {
       const rawPassword = String(emp.password || defaultPwd || '').trim();
-      const packedOffice2 =
-        emp.office3 !== undefined
-          ? packExtraOffices(emp.office2, emp.office3)
-          : normalizeOfficeValue(emp.office2);
+      const { fields: officeFields, maxSlot } = buildOfficeFields(emp);
+      if (maxSlot > maxSlotNeeded) maxSlotNeeded = maxSlot;
       return {
         id: emp.id ? String(emp.id) : String(baseTime + idx),
         name: emp.name || '',
         nip: emp.nip || '',
-        office: normalizeOfficeValue(emp.office),
-        office2: packedOffice2,
+        ...officeFields,
         email: emp.email || '',
         gender: emp.gender || '',
         cluster: emp.cluster || '',
@@ -496,6 +582,7 @@ async function startServer() {
     });
 
     try {
+      ensureOfficeColumns('Employees', maxSlotNeeded);
       upsertMany('Employees', preparedEmployees, 0);
       triggerBackgroundSync();
       return res.json({ success: true, message: `${employeesData.length} karyawan berhasil ditambahkan` });
@@ -681,17 +768,14 @@ async function startServer() {
       if (!user) {
         const userRow = findRowBy('Users', 'nip', nip);
         if (userRow && verifyPassword(password, userRow.password)) {
-          const userExtras = splitExtraOffices(userRow.office2);
           const empRow = findRowBy('Employees', 'nip', nip);
-          const empExtras = empRow ? splitExtraOffices(empRow.office2) : { office2: '', office3: '' };
+          const officeData = serializeOfficeFields(userRow, empRow);
           user = {
             id: userRow.id,
             nip: String(userRow.nip || '').trim(),
             name: userRow.name,
             role: userRow.role || 'user',
-            office: userRow.office || empRow?.office || '',
-            office2: userExtras.office2 || empExtras.office2,
-            office3: userExtras.office3 || empExtras.office3,
+            ...officeData,
             unit: userRow.unit || empRow?.unit || '',
           };
         }
@@ -701,15 +785,13 @@ async function startServer() {
       if (!user) {
         const empRow = findRowBy('Employees', 'nip', nip);
         if (empRow && verifyPassword(password, empRow.password)) {
-          const empExtras = splitExtraOffices(empRow.office2);
+          const officeData = serializeOfficeFields(empRow);
           user = {
             id: empRow.id,
             nip: String(empRow.nip || '').trim(),
             name: empRow.name,
             role: 'user',
-            office: empRow.office,
-            office2: empExtras.office2,
-            office3: empExtras.office3,
+            ...officeData,
             unit: empRow.unit || '',
           };
         }
@@ -831,7 +913,7 @@ async function startServer() {
   });
 
   app.post('/api/register', (req, res) => {
-    const { nip, name, email, password, gender, cluster, unit, desa, office2, office3 } = req.body;
+    const { nip, name, email, password, gender, cluster, unit } = req.body;
     const cleanNip = String(nip || '').trim();
 
     // 1. Validate NIP against Employees data
@@ -846,10 +928,12 @@ async function startServer() {
       return res.status(400).json({ success: false, message: 'NIP sudah terdaftar sebagai user' });
     }
 
-    const cleanOffice1 = normalizeOfficeValue(desa);
-    const packedOffice2 = packExtraOffices(office2, office3);
+    const { fields: officeFields, maxSlot } = buildOfficeFields(req.body || {});
 
     try {
+      ensureOfficeColumns('Users', maxSlot);
+      ensureOfficeColumns('Employees', maxSlot);
+
       upsertRow(
         'Users',
         {
@@ -862,16 +946,16 @@ async function startServer() {
           gender: gender || '',
           cluster: cluster || '',
           unit: unit || '',
-          office: cleanOffice1,
-          office2: packedOffice2,
+          ...officeFields,
         },
         0
       );
 
-      // Sync selected office addresses (1-3) to the matching Employees record
+      // Sync selected separate office columns (office, office2, office3, ...) to matching Employees row
       const empPatch: Record<string, string> = {};
-      if (cleanOffice1) empPatch.office = cleanOffice1;
-      if (packedOffice2) empPatch.office2 = packedOffice2;
+      for (const [col, val] of Object.entries(officeFields)) {
+        if (val) empPatch[col] = val;
+      }
       if (Object.keys(empPatch).length > 0) {
         updateRowFields('Employees', empRow.id, empPatch, 0);
       }
@@ -1469,12 +1553,23 @@ async function startServer() {
 
   app.get('/api/users', (_req, res) => {
     try {
-      const users = getAllRows('Users').map((u) => ({
-        id: u.id,
-        nip: u.nip,
-        name: u.name,
-        role: u.role,
-      }));
+      const empByNip = new Map<string, Record<string, string>>();
+      for (const e of getAllRows('Employees')) {
+        const key = String(e.nip || '').trim();
+        if (key) empByNip.set(key, e);
+      }
+
+      const users = getAllRows('Users').map((u) => {
+        const empRow = empByNip.get(String(u.nip || '').trim());
+        const officeData = serializeOfficeFields(u, empRow);
+        return {
+          id: u.id,
+          nip: u.nip,
+          name: u.name,
+          role: u.role,
+          ...officeData,
+        };
+      });
       return res.json(users);
     } catch (error) {
       console.error('Error fetching users from SQLite:', error);

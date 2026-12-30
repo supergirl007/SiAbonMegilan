@@ -64,7 +64,7 @@ export default function UserHome() {
   const [isWithinRange, setIsWithinRange] = useState(false);
   const [address, setAddress] = useState<string>('');
 
-  const [user, setUser] = useState<{name: string, nip: string, office: string, office2?: string, office3?: string, unit?: string} | null>(null);
+  const [user, setUser] = useState<{name: string, nip: string, office: string, office2?: string, office3?: string, offices?: string[], unit?: string, [key: string]: any} | null>(null);
   const [settings, setSettings] = useState<any>(null);
   const [hasCheckedIn, setHasCheckedIn] = useState(false);
   const [hasCheckedOut, setHasCheckedOut] = useState(false);
@@ -313,18 +313,26 @@ export default function UserHome() {
               const nextOffice = matchedEmp.office || storedUser.office || '';
               const nextOffice2 = matchedEmp.office2 || storedUser.office2 || '';
               const nextOffice3 = matchedEmp.office3 || storedUser.office3 || '';
+              const nextOffices: string[] = Array.isArray(matchedEmp.offices) && matchedEmp.offices.length > 0
+                ? matchedEmp.offices
+                : [nextOffice, nextOffice2, nextOffice3].filter(Boolean);
               const nextUnit = matchedEmp.unit || storedUser.unit || '';
+              const prevOfficesKey = JSON.stringify(storedUser.offices || []);
+              const nextOfficesKey = JSON.stringify(nextOffices);
               if (
                 nextOffice !== (storedUser.office || '') ||
                 nextOffice2 !== (storedUser.office2 || '') ||
                 nextOffice3 !== (storedUser.office3 || '') ||
+                nextOfficesKey !== prevOfficesKey ||
                 nextUnit !== (storedUser.unit || '')
               ) {
                 const mergedUser = {
                   ...storedUser,
+                  ...matchedEmp,
                   office: nextOffice,
                   office2: nextOffice2,
                   office3: nextOffice3,
+                  offices: nextOffices,
                   unit: nextUnit,
                 };
                 setUser(mergedUser);
@@ -889,9 +897,17 @@ export default function UserHome() {
       const detectedAddress = geoResult.address || `${userLat.toFixed(5)}, ${userLng.toFixed(5)}`;
       setAddress(detectedAddress);
       
-      const officeAddress = user?.office?.toLowerCase() || '';
-      const officeAddress2 = user?.office2?.toLowerCase() || '';
-      const officeAddress3 = user?.office3?.toLowerCase() || '';
+      const assignedOffices: string[] = Array.isArray(user?.offices) && user.offices.length > 0
+        ? user.offices.map((o) => String(o || '').toLowerCase()).filter(Boolean)
+        : Object.keys(user || {})
+            .filter((k) => /^office\d*$/i.test(k))
+            .sort((a, b) => {
+              const na = a.toLowerCase() === 'office' ? 1 : parseInt(a.replace(/\D/g, ''), 10) || 99;
+              const nb = b.toLowerCase() === 'office' ? 1 : parseInt(b.replace(/\D/g, ''), 10) || 99;
+              return na - nb;
+            })
+            .map((k) => String(user?.[k] || '').toLowerCase())
+            .filter(Boolean);
       const locationNameLower = detectedAddress.toLowerCase();
       
       let withinRange = false;
@@ -919,11 +935,7 @@ export default function UserHome() {
         return false;
       };
 
-      if (
-        isNameMatch(officeAddress, locationNameLower) ||
-        isNameMatch(officeAddress2, locationNameLower) ||
-        isNameMatch(officeAddress3, locationNameLower)
-      ) {
+      if (assignedOffices.some((off) => isNameMatch(off, locationNameLower))) {
         withinRange = true;
       }
 
@@ -933,12 +945,9 @@ export default function UserHome() {
         withinRange = locations.some(loc => {
           if (!loc.coordinates) return false;
           
-          // Hanya cek lokasi yang namanya sesuai dengan office, office2, atau office3 user
+          // Cek semua lokasi yang namanya sesuai dengan salah satu kantor user (office, office2, office3, ...)
           const locNameLower = (loc.desa || loc.name || '').toLowerCase();
-          const isUserLocation =
-            isNameMatch(officeAddress, locNameLower) ||
-            isNameMatch(officeAddress2, locNameLower) ||
-            isNameMatch(officeAddress3, locNameLower);
+          const isUserLocation = assignedOffices.some((off) => isNameMatch(off, locNameLower));
           
           if (!isUserLocation) return false;
 
@@ -1516,9 +1525,12 @@ export default function UserHome() {
               <div className="text-slate-600 dark:text-slate-300 text-sm mt-2 space-y-1">
                 <p><strong>Nama:</strong> {replacingFriendNip ? (employees.find(e => e.nip === replacingFriendNip)?.name || user.name) + ' (Digantikan)' : user.name}</p>
                 <p><strong>NIP:</strong> {replacingFriendNip || user.nip}</p>
-                <p><strong>Kantor 1:</strong> {user.office}</p>
-                {user.office2 && <p><strong>Kantor 2:</strong> {user.office2}</p>}
-                {user.office3 && <p><strong>Kantor 3:</strong> {user.office3}</p>}
+                {(Array.isArray(user.offices) && user.offices.length > 0
+                  ? user.offices
+                  : [user.office, user.office2, user.office3].filter(Boolean)
+                ).map((off, idx) => (
+                  <p key={`user-office-${idx}`}><strong>Kantor {idx + 1}:</strong> {off}</p>
+                ))}
               </div>
             )}
           </CardHeader>

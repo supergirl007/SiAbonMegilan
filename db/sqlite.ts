@@ -14,11 +14,11 @@ export const SHEET_SCHEMAS = {
   },
   Users: {
     pk: 'id',
-    columns: ['id', 'nip', 'name', 'email', 'role', 'password', 'gender', 'cluster', 'unit', 'office', 'office2'],
+    columns: ['id', 'nip', 'name', 'email', 'role', 'password', 'gender', 'cluster', 'unit', 'office', 'office2', 'office3'],
   },
   Employees: {
     pk: 'id',
-    columns: ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount'],
+    columns: ['id', 'name', 'nip', 'office', 'office2', 'email', 'gender', 'cluster', 'unit', 'password', 'photoUrl', 'photoUploadCount', 'office3'],
   },
   DeviceBindings: {
     pk: 'nip',
@@ -126,9 +126,160 @@ function serializeValue(val: unknown): string {
   return String(val);
 }
 
+const OFFICE_COL_REGEX = /^office([2-9]|[1-9]\d+)?$/i;
+const EXTRA_OFFICE_COL_REGEX = /^office([3-9]|[1-9]\d+)$/;
+const MULTI_OFFICE_TABLES: readonly TableName[] = ['Users', 'Employees'];
+
+export function isOfficeColumn(colName: string): boolean {
+  return OFFICE_COL_REGEX.test(colName.trim());
+}
+
+export function getOfficeColumnName(slot1Based: number): string {
+  return slot1Based <= 1 ? 'office' : `office${slot1Based}`;
+}
+
+export function getOfficeColumnSlot(colName: string): number {
+  const clean = colName.trim().toLowerCase();
+  if (clean === 'office') return 1;
+  const match = clean.match(/^office(\d+)$/);
+  return match ? parseInt(match[1], 10) : Number.MAX_SAFE_INTEGER;
+}
+
+export function getSortedOfficeColumns(columns: readonly string[]): string[] {
+  return columns
+    .filter((c) => isOfficeColumn(c))
+    .sort((a, b) => getOfficeColumnSlot(a) - getOfficeColumnSlot(b));
+}
+
+export function normalizeOfficeValue(val: unknown): string {
+  const clean = String(val ?? '').trim();
+  return clean.toLowerCase() === 'none' ? '' : clean;
+}
+
+export interface SplitOfficeResult {
+  fields: Record<string, string>;
+  offices: string[];
+  hasDelimitedValue: boolean;
+  maxSlot: number;
+}
+
+/**
+ * Splits any legacy '||' delimited office strings (in office, office2, etc.)
+ * into individual sequential columns: office, office2, office3, office4, ...
+ * Rows without '||' preserve their exact existing column positions.
+ */
+export function splitOfficeRow(row: Record<string, unknown>, columns: readonly string[]): SplitOfficeResult {
+  const officeCols = getSortedOfficeColumns(columns);
+  const fields: Record<string, string> = {};
+  let hasDelimitedValue = false;
+
+  // First check whether any cell actually contains '||'
+  for (const col of officeCols) {
+    const raw = String(row[col] ?? '');
+    if (raw.includes('||')) {
+      hasDelimitedValue = true;
+      break;
+    }
+  }
+
+  if (!hasDelimitedValue) {
+    let maxSlot = Math.max(3, ...officeCols.map(getOfficeColumnSlot).filter((n) => Number.isFinite(n)));
+    const offices: string[] = [];
+    for (const col of officeCols) {
+      const val = normalizeOfficeValue(row[col]);
+      fields[col] = val;
+      if (val) offices.push(val);
+    }
+    return { fields, offices, hasDelimitedValue: false, maxSlot };
+  }
+
+  // Build ordered slot array by expanding any '||' values in place
+  const expanded: string[] = [];
+  for (const col of officeCols) {
+    const raw = String(row[col] ?? '');
+    if (raw.includes('||')) {
+      const parts = raw.split(/\s*\|\|\s*/).map(normalizeOfficeValue);
+      // Preserve intentional leading empty slot when e.g. office2 = " || Sidomukti"
+      expanded.push(...parts);
+    } else {
+      const clean = normalizeOfficeValue(raw);
+      expanded.push(clean);
+    }
+  }
+
+  // Trim trailing empty slots only (keep internal empty slots intact)
+  while (expanded.length > 0 && !expanded[expanded.length - 1]) {
+    expanded.pop();
+  }
+
+  const maxSlot = Math.max(3, expanded.length, ...officeCols.map(getOfficeColumnSlot).filter((n) => Number.isFinite(n)));
+  for (let slot = 1; slot <= maxSlot; slot++) {
+    const colName = getOfficeColumnName(slot);
+    fields[colName] = expanded[slot - 1] ?? '';
+  }
+
+  const offices = expanded.filter(Boolean);
+  return { fields, offices, hasDelimitedValue: true, maxSlot };
+}
+
+function getLiveTableColumns(table: TableName): string[] {
+  try {
+    const info = sqliteDb.prepare(`PRAGMA table_info(${q(table)})`).all() as { name: string }[];
+    return info.map((c) => c.name).filter((n) => n !== 'sync_status' && n !== 'updated_at');
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Returns live column names for a table (excluding sync_status & updated_at),
+ * preserving schema order and appending any dynamically added officeN columns.
+ */
+export function getTableColumns(table: TableName): string[] {
+  const schemaCols: string[] = [...SHEET_SCHEMAS[table].columns];
+  const liveCols = getLiveTableColumns(table);
+  if (liveCols.length === 0) return schemaCols;
+  const liveSet = new Set(liveCols);
+  const merged = schemaCols.filter((c) => liveSet.has(c));
+  for (const col of liveCols) {
+    if (!merged.includes(col)) merged.push(col);
+  }
+  return merged;
+}
+
+/**
+ * Safely adds missing office3, office4, ... columns to Users or Employees
+ * using ALTER TABLE ADD COLUMN without modifying any existing columns or data.
+ */
+export function ensureOfficeColumns(table: TableName, upToSlotOrNames: number | string[]): string[] {
+  if (!MULTI_OFFICE_TABLES.includes(table)) return [];
+
+  const targetNames: string[] = Array.isArray(upToSlotOrNames)
+    ? upToSlotOrNames.filter((n) => EXTRA_OFFICE_COL_REGEX.test(n))
+    : Array.from(
+        { length: Math.max(0, upToSlotOrNames - 2) },
+        (_, i) => getOfficeColumnName(i + 3)
+      ).filter((n) => EXTRA_OFFICE_COL_REGEX.test(n));
+
+  if (targetNames.length === 0) return [];
+
+  const existing = new Set(getLiveTableColumns(table));
+  const added: string[] = [];
+
+  for (const col of targetNames) {
+    if (!existing.has(col)) {
+      sqliteDb.exec(`ALTER TABLE ${q(table)} ADD COLUMN ${q(col)} TEXT NOT NULL DEFAULT '';`);
+      existing.add(col);
+      added.push(col);
+    }
+  }
+
+  return added;
+}
+
 function assertAllowedColumn(table: TableName, column: string): void {
-  const schema = SHEET_SCHEMAS[table];
-  if (!(schema.columns as readonly string[]).includes(column)) {
+  const allowed = getTableColumns(table);
+  if (!allowed.includes(column)) {
     throw new Error(`Invalid column "${column}" for table "${table}"`);
   }
 }
@@ -157,6 +308,10 @@ export function initSchema(): void {
     );
   `);
 
+  // Safely upgrade existing SQLite tables to include office3 without altering existing data
+  ensureOfficeColumns('Users', 3);
+  ensureOfficeColumns('Employees', 3);
+
   // Indexes for hot query paths
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_Admins_nip ON "Admins" ("nip");`);
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_Users_nip ON "Users" ("nip");`);
@@ -165,6 +320,74 @@ export function initSchema(): void {
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_Attendance_nip_date ON "Attendance" ("nip", "date");`);
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_AbsensiSenam_date ON "AbsensiSenam" ("date");`);
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_AbsensiApel_date ON "AbsensiApel" ("date");`);
+}
+
+export interface OfficeMigrationStats {
+  table: TableName;
+  scanned: number;
+  migrated: number;
+  columnsAdded: string[];
+}
+
+/**
+ * One-time idempotent migration for SQLite:
+ * Scans Users & Employees for legacy '||' delimiters in office columns and splits
+ * them into separate columns (office, office2, office3, office4, ...).
+ * Rows without '||' are left completely untouched.
+ */
+export function migrateDelimitedOfficesInSqlite(dryRun = false): OfficeMigrationStats[] {
+  const results: OfficeMigrationStats[] = [];
+
+  for (const table of MULTI_OFFICE_TABLES) {
+    const schema = SHEET_SCHEMAS[table];
+    const currentCols = getTableColumns(table);
+    const officeCols = getSortedOfficeColumns(currentCols);
+    const rows = getAllRows(table);
+
+    let maxNeededSlot = 3;
+    const pendingUpdates: { pk: string; fields: Record<string, string> }[] = [];
+
+    for (const row of rows) {
+      const split = splitOfficeRow(row, officeCols);
+      if (!split.hasDelimitedValue) continue;
+      if (split.maxSlot > maxNeededSlot) maxNeededSlot = split.maxSlot;
+      const pkVal = String(row[schema.pk] ?? '').trim();
+      if (!pkVal) continue;
+      pendingUpdates.push({ pk: pkVal, fields: split.fields });
+    }
+
+    let columnsAdded: string[] = [];
+    if (!dryRun) {
+      columnsAdded = ensureOfficeColumns(table, maxNeededSlot);
+      if (pendingUpdates.length > 0) {
+        const tx = sqliteDb.transaction((items: { pk: string; fields: Record<string, string> }[]) => {
+          for (const item of items) {
+            updateRowFields(table, item.pk, item.fields, 0);
+          }
+        });
+        tx(pendingUpdates);
+        console.log(
+          `[SQLiteMigration] Split '||' pada ${pendingUpdates.length} baris di tabel "${table}"` +
+            (columnsAdded.length > 0 ? ` (kolom baru: ${columnsAdded.join(', ')})` : '')
+        );
+      }
+    } else if (maxNeededSlot > 3) {
+      const existing = new Set(currentCols);
+      for (let s = 3; s <= maxNeededSlot; s++) {
+        const name = getOfficeColumnName(s);
+        if (!existing.has(name)) columnsAdded.push(name);
+      }
+    }
+
+    results.push({
+      table,
+      scanned: rows.length,
+      migrated: pendingUpdates.length,
+      columnsAdded,
+    });
+  }
+
+  return results;
 }
 
 export function countRows(table: TableName): number {
@@ -207,19 +430,23 @@ export function findRowsBy(
 
 function buildUpsertStatement(table: TableName) {
   const schema = SHEET_SCHEMAS[table];
-  const cols = [...schema.columns, 'sync_status', 'updated_at'];
+  const tableCols = getTableColumns(table);
+  const cols = [...tableCols, 'sync_status', 'updated_at'];
   const placeholders = cols.map(() => '?').join(', ');
-  const updates = schema.columns
+  const updates = tableCols
     .filter((c) => c !== schema.pk)
     .map((c) => `${q(c)} = excluded.${q(c)}`)
     .concat(['sync_status = excluded.sync_status', 'updated_at = excluded.updated_at'])
     .join(', ');
 
-  return sqliteDb.prepare(`
-    INSERT INTO ${q(table)} (${cols.map(q).join(', ')})
-    VALUES (${placeholders})
-    ON CONFLICT(${q(schema.pk)}) DO UPDATE SET ${updates}
-  `);
+  return {
+    tableCols,
+    stmt: sqliteDb.prepare(`
+      INSERT INTO ${q(table)} (${cols.map(q).join(', ')})
+      VALUES (${placeholders})
+      ON CONFLICT(${q(schema.pk)}) DO UPDATE SET ${updates}
+    `),
+  };
 }
 
 export function upsertRow(
@@ -233,9 +460,15 @@ export function upsertRow(
     throw new Error(`Missing primary key "${schema.pk}" for table "${table}"`);
   }
 
-  const stmt = buildUpsertStatement(table);
+  // Dynamically add extra officeN columns if present in payload
+  if (MULTI_OFFICE_TABLES.includes(table)) {
+    const extraOfficeCols = Object.keys(rowObj).filter((k) => EXTRA_OFFICE_COL_REGEX.test(k));
+    if (extraOfficeCols.length > 0) ensureOfficeColumns(table, extraOfficeCols);
+  }
+
+  const { tableCols, stmt } = buildUpsertStatement(table);
   const nowIso = new Date().toISOString();
-  const params: (string | number)[] = schema.columns.map((col) =>
+  const params: (string | number)[] = tableCols.map((col) =>
     col === schema.pk ? pkVal : serializeValue(rowObj[col])
   );
   params.push(syncStatus, nowIso);
@@ -256,7 +489,18 @@ export function upsertMany(
 ): number {
   if (rowObjs.length === 0) return 0;
   const schema = SHEET_SCHEMAS[table];
-  const stmt = buildUpsertStatement(table);
+
+  if (MULTI_OFFICE_TABLES.includes(table)) {
+    const extraOfficeCols = new Set<string>();
+    for (const rowObj of rowObjs) {
+      for (const k of Object.keys(rowObj)) {
+        if (EXTRA_OFFICE_COL_REGEX.test(k)) extraOfficeCols.add(k);
+      }
+    }
+    if (extraOfficeCols.size > 0) ensureOfficeColumns(table, Array.from(extraOfficeCols));
+  }
+
+  const { tableCols, stmt } = buildUpsertStatement(table);
   const clearDeleteStmt = sqliteDb.prepare(
     'DELETE FROM sync_deletes WHERE table_name = ? AND pk_value = ?'
   );
@@ -267,7 +511,7 @@ export function upsertMany(
     for (const rowObj of items) {
       const pkVal = serializeValue(rowObj[schema.pk]).trim();
       if (!pkVal) continue;
-      const params: (string | number)[] = schema.columns.map((col) =>
+      const params: (string | number)[] = tableCols.map((col) =>
         col === schema.pk ? pkVal : serializeValue(rowObj[col])
       );
       params.push(syncStatus, nowIso);
@@ -290,8 +534,15 @@ export function updateRowFields(
   syncStatus: 0 | 1 = 0
 ): boolean {
   const schema = SHEET_SCHEMAS[table];
+
+  if (MULTI_OFFICE_TABLES.includes(table)) {
+    const extraOfficeCols = Object.keys(partial).filter((k) => EXTRA_OFFICE_COL_REGEX.test(k));
+    if (extraOfficeCols.length > 0) ensureOfficeColumns(table, extraOfficeCols);
+  }
+
+  const tableCols = getTableColumns(table);
   const entries = Object.entries(partial).filter(
-    ([col, val]) => col !== schema.pk && (schema.columns as readonly string[]).includes(col) && val !== undefined
+    ([col, val]) => col !== schema.pk && tableCols.includes(col) && val !== undefined
   );
   if (entries.length === 0) return false;
 

@@ -331,13 +331,21 @@ export default function UserProfile() {
         <CardContent className="space-y-4">
           <div>
             <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Kantor / Penempatan</p>
-            <p className="font-medium">Kantor 1: {employeeData?.office || user.office || 'Puskesmas Induk'}</p>
-            {(employeeData?.office2 || user.office2) && (
-              <p className="font-medium">Kantor 2: {employeeData?.office2 || user.office2}</p>
-            )}
-            {(employeeData?.office3 || user.office3) && (
-              <p className="font-medium">Kantor 3: {employeeData?.office3 || user.office3}</p>
-            )}
+            {(
+              (Array.isArray(employeeData?.offices) && employeeData.offices.length > 0
+                ? employeeData.offices
+                : Array.isArray(user.offices) && user.offices.length > 0
+                ? user.offices
+                : [
+                    employeeData?.office || user.office || 'Puskesmas Induk',
+                    employeeData?.office2 || user.office2 || '',
+                    employeeData?.office3 || user.office3 || '',
+                  ].filter(Boolean)) as string[]
+            ).map((off, idx) => (
+              <p key={`profile-office-${idx}`} className="font-medium">
+                Kantor {idx + 1}: {off}
+              </p>
+            ))}
           </div>
           <div>
             <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Unit</p>
