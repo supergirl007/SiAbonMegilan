@@ -312,6 +312,23 @@ export function initSchema(): void {
   ensureOfficeColumns('Users', 3);
   ensureOfficeColumns('Employees', 3);
 
+  // Playbook (Linktree-style in-app hub) table — synced to Google Sheets tab "Playbooks"
+  sqliteDb.exec(`
+    CREATE TABLE IF NOT EXISTS "playbooks" (
+      "id" TEXT PRIMARY KEY,
+      "title" TEXT NOT NULL DEFAULT '',
+      "url" TEXT NOT NULL DEFAULT '',
+      "logo_url" TEXT NOT NULL DEFAULT '',
+      "is_active" INTEGER NOT NULL DEFAULT 1,
+      "sort_order" INTEGER NOT NULL DEFAULT 0,
+      "sync_status" INTEGER NOT NULL DEFAULT 0,
+      "created_at" TEXT NOT NULL DEFAULT (datetime('now')),
+      "updated_at" TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+  sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_playbooks_sync ON "playbooks" (sync_status);`);
+  sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_playbooks_active_order ON "playbooks" (is_active, sort_order, created_at);`);
+
   // Indexes for hot query paths
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_Admins_nip ON "Admins" ("nip");`);
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_Users_nip ON "Users" ("nip");`);
@@ -620,6 +637,208 @@ export function clearProcessedDeletes(ids: number[]): void {
     for (const id of delIds) stmt.run(id);
   });
   tx(ids);
+}
+
+export const PLAYBOOK_SHEET_COLUMNS = [
+  'id',
+  'title',
+  'url',
+  'logo_url',
+  'is_active',
+  'sort_order',
+  'created_at',
+  'updated_at',
+] as const;
+
+export interface PlaybookRecord {
+  id: string;
+  title: string;
+  url: string;
+  logo_url: string;
+  is_active: number;
+  sort_order: number;
+  sync_status: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export function countPlaybooks(): number {
+  const row = sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM "playbooks"').get() as { cnt: number };
+  return row ? row.cnt : 0;
+}
+
+export function getActivePlaybooks(): PlaybookRecord[] {
+  return sqliteDb
+    .prepare(
+      'SELECT * FROM "playbooks" WHERE is_active = 1 ORDER BY sort_order ASC, created_at ASC'
+    )
+    .all() as PlaybookRecord[];
+}
+
+export function getAllPlaybooks(): PlaybookRecord[] {
+  return sqliteDb
+    .prepare('SELECT * FROM "playbooks" ORDER BY sort_order ASC, created_at ASC')
+    .all() as PlaybookRecord[];
+}
+
+export function getPlaybookById(id: string): PlaybookRecord | undefined {
+  return sqliteDb
+    .prepare('SELECT * FROM "playbooks" WHERE id = ? LIMIT 1')
+    .get(String(id).trim()) as PlaybookRecord | undefined;
+}
+
+export function createPlaybook(input: {
+  id: string;
+  title: string;
+  url: string;
+  logo_url?: string;
+  is_active?: number | boolean;
+  sort_order?: number;
+}): PlaybookRecord {
+  const nowIso = new Date().toISOString();
+  const isActive = input.is_active === false || input.is_active === 0 ? 0 : 1;
+  const sortOrder = Number.isFinite(Number(input.sort_order)) ? Number(input.sort_order) : 0;
+  const cleanId = String(input.id).trim();
+  const cleanTitle = String(input.title).trim();
+  const cleanUrl = String(input.url).trim();
+  const cleanLogo = String(input.logo_url || '').trim();
+
+  sqliteDb
+    .prepare(
+      `INSERT INTO "playbooks" (id, title, url, logo_url, is_active, sort_order, sync_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+    )
+    .run(cleanId, cleanTitle, cleanUrl, cleanLogo, isActive, sortOrder, nowIso, nowIso);
+
+  sqliteDb
+    .prepare('DELETE FROM sync_deletes WHERE table_name = ? AND pk_value = ?')
+    .run('playbooks', cleanId);
+
+  return getPlaybookById(cleanId)!;
+}
+
+export function updatePlaybook(
+  id: string,
+  patch: {
+    title?: string;
+    url?: string;
+    logo_url?: string;
+    is_active?: number | boolean;
+    sort_order?: number;
+  }
+): PlaybookRecord | undefined {
+  const existing = getPlaybookById(id);
+  if (!existing) return undefined;
+
+  const nextTitle = patch.title !== undefined ? String(patch.title).trim() : existing.title;
+  const nextUrl = patch.url !== undefined ? String(patch.url).trim() : existing.url;
+  const nextLogo = patch.logo_url !== undefined ? String(patch.logo_url).trim() : existing.logo_url;
+  const nextActive =
+    patch.is_active !== undefined
+      ? patch.is_active === false || patch.is_active === 0
+        ? 0
+        : 1
+      : existing.is_active;
+  const nextSort =
+    patch.sort_order !== undefined && Number.isFinite(Number(patch.sort_order))
+      ? Number(patch.sort_order)
+      : existing.sort_order;
+  const nowIso = new Date().toISOString();
+
+  sqliteDb
+    .prepare(
+      `UPDATE "playbooks"
+       SET title = ?, url = ?, logo_url = ?, is_active = ?, sort_order = ?, sync_status = 0, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(nextTitle, nextUrl, nextLogo, nextActive, nextSort, nowIso, existing.id);
+
+  return getPlaybookById(existing.id);
+}
+
+export function togglePlaybook(id: string): PlaybookRecord | undefined {
+  const existing = getPlaybookById(id);
+  if (!existing) return undefined;
+  const nextActive = existing.is_active === 1 ? 0 : 1;
+  const nowIso = new Date().toISOString();
+
+  sqliteDb
+    .prepare('UPDATE "playbooks" SET is_active = ?, sync_status = 0, updated_at = ? WHERE id = ?')
+    .run(nextActive, nowIso, existing.id);
+
+  return getPlaybookById(existing.id);
+}
+
+export function deletePlaybook(id: string, queueSheetDelete = true): boolean {
+  const cleanId = String(id).trim();
+  if (!cleanId) return false;
+
+  const tx = sqliteDb.transaction(() => {
+    const info = sqliteDb.prepare('DELETE FROM "playbooks" WHERE id = ?').run(cleanId);
+    if (info.changes > 0 && queueSheetDelete) {
+      sqliteDb
+        .prepare('INSERT INTO sync_deletes (table_name, pk_value, created_at) VALUES (?, ?, ?)')
+        .run('playbooks', cleanId, new Date().toISOString());
+    }
+    return info.changes > 0;
+  });
+
+  return tx();
+}
+
+export function getPendingPlaybooks(limit = 200): PlaybookRecord[] {
+  return sqliteDb
+    .prepare('SELECT * FROM "playbooks" WHERE sync_status = 0 ORDER BY updated_at ASC LIMIT ?')
+    .all(limit) as PlaybookRecord[];
+}
+
+export function markPlaybooksSynced(items: { id: string; updatedAt: string }[]): void {
+  if (items.length === 0) return;
+  const stmt = sqliteDb.prepare(
+    'UPDATE "playbooks" SET sync_status = 1 WHERE id = ? AND updated_at = ?'
+  );
+  const tx = sqliteDb.transaction((rows: { id: string; updatedAt: string }[]) => {
+    for (const row of rows) stmt.run(row.id, row.updatedAt);
+  });
+  tx(items);
+}
+
+export function upsertPlaybooksFromSheet(rows: Record<string, unknown>[]): number {
+  if (rows.length === 0) return 0;
+  const stmt = sqliteDb.prepare(`
+    INSERT INTO "playbooks" (id, title, url, logo_url, is_active, sort_order, sync_status, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      title = excluded.title,
+      url = excluded.url,
+      logo_url = excluded.logo_url,
+      is_active = excluded.is_active,
+      sort_order = excluded.sort_order,
+      sync_status = 1,
+      created_at = excluded.created_at,
+      updated_at = excluded.updated_at
+  `);
+
+  let count = 0;
+  const nowIso = new Date().toISOString();
+  const tx = sqliteDb.transaction((items: Record<string, unknown>[]) => {
+    for (const row of items) {
+      const id = String(row.id ?? '').trim();
+      const title = String(row.title ?? '').trim();
+      const url = String(row.url ?? '').trim();
+      if (!id || !title || !url) continue;
+      const logoUrl = String(row.logo_url ?? '').trim();
+      const rawActive = String(row.is_active ?? '1').trim().toLowerCase();
+      const isActive = rawActive === '0' || rawActive === 'false' ? 0 : 1;
+      const sortOrder = Number.isFinite(Number(row.sort_order)) ? Number(row.sort_order) : 0;
+      const createdAt = String(row.created_at ?? '').trim() || nowIso;
+      const updatedAt = String(row.updated_at ?? '').trim() || nowIso;
+      stmt.run(id, title, url, logoUrl, isActive, sortOrder, createdAt, updatedAt);
+      count++;
+    }
+  });
+  tx(rows);
+  return count;
 }
 
 export function closeDatabase(): void {

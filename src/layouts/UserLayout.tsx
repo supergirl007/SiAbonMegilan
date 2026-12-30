@@ -1,5 +1,5 @@
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
-import { Home, CalendarDays, User, FileText, LogOut } from 'lucide-react';
+import { Home, CalendarDays, User, FileText, LogOut, LayoutGrid } from 'lucide-react';
 import { ThemeToggle } from '../components/ThemeToggle';
 
 export default function UserLayout() {
@@ -16,6 +16,7 @@ export default function UserLayout() {
     { path: '/user', label: 'Beranda', icon: Home },
     { path: '/user/history', label: 'Riwayat', icon: CalendarDays },
     { path: '/user/leave', label: 'Izin', icon: FileText },
+    { path: '/user/playbook', label: 'Playbook', icon: LayoutGrid },
     { path: '/user/profile', label: 'Profil', icon: User },
   ];
 
@@ -32,7 +33,7 @@ export default function UserLayout() {
 
       {/* Bottom Navigation */}
       <nav className="fixed bottom-0 left-0 right-0 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe z-50">
-        <div className="flex justify-around items-center h-16 px-2 max-w-md mx-auto">
+        <div className="flex justify-around items-center h-16 px-1 max-w-md mx-auto">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = location.pathname === item.path;

@@ -16,6 +16,7 @@ import UserHome from './pages/user/Home';
 import UserHistory from './pages/user/History';
 import UserProfile from './pages/user/Profile';
 import UserLeave from './pages/user/Leave';
+import UserPlaybook from './pages/user/Playbook';
 import AdminAttendance from './pages/admin/Attendance';
 import AdminEmployees from './pages/admin/Employees';
 import AdminSettings from './pages/admin/Settings';
@@ -199,6 +200,7 @@ export default function App() {
           <Route path="history" element={<UserHistory />} />
           <Route path="profile" element={<UserProfile />} />
           <Route path="leave" element={<UserLeave />} />
+          <Route path="playbook" element={<UserPlaybook />} />
         </Route>
 
         <Route path="*" element={<Navigate to="/login" replace />} />

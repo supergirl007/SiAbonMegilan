@@ -10,18 +10,25 @@ import {
   TableName,
   closeDatabase,
   countRows,
+  createPlaybook,
+  deletePlaybook,
   deleteRowByPk,
   ensureOfficeColumns,
   findRowBy,
+  getActivePlaybooks,
+  getAllPlaybooks,
   getAllRows,
   getDbPath,
   getOfficeColumnName,
   getOfficeColumnSlot,
+  getPlaybookById,
   getRowByPk,
   getSortedOfficeColumns,
   migrateDelimitedOfficesInSqlite,
   normalizeOfficeValue,
   splitOfficeRow,
+  togglePlaybook,
+  updatePlaybook,
   updateRowFields,
   upsertMany,
   upsertRow,
@@ -1920,6 +1927,186 @@ async function startServer() {
     } catch (error) {
       console.error('Error saving settings to SQLite:', error);
       return res.status(500).json({ success: false, message: 'Gagal menyimpan pengaturan.' });
+    }
+  });
+
+  // --- Playbook (In-App Link Hub) API ---
+  function isValidHttpUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(String(rawUrl || '').trim());
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  function isValidLogoUrl(rawLogo: string): boolean {
+    const clean = String(rawLogo || '').trim();
+    if (!clean) return true;
+    if (clean.startsWith('data:image/')) return true;
+    if (clean.startsWith('/')) return true;
+    return isValidHttpUrl(clean);
+  }
+
+  // User view: only active items, ordered by sort_order / created_at
+  app.get('/api/playbooks', (_req, res) => {
+    try {
+      const items = getActivePlaybooks();
+      return res.json(items);
+    } catch (error) {
+      console.error('Error fetching active playbooks from SQLite:', error);
+      return res.status(500).json([]);
+    }
+  });
+
+  // Admin view: all items (active and inactive)
+  app.get('/api/admin/playbooks', (_req, res) => {
+    try {
+      const items = getAllPlaybooks();
+      return res.json(items);
+    } catch (error) {
+      console.error('Error fetching all playbooks from SQLite:', error);
+      return res.status(500).json([]);
+    }
+  });
+
+  app.post('/api/admin/playbooks', (req, res) => {
+    const title = String(req.body?.title || '').trim();
+    const url = String(req.body?.url || '').trim();
+    const logoUrl = String(req.body?.logo_url || '').trim();
+    const rawActive = req.body?.is_active;
+    const isActive = rawActive === undefined ? 1 : rawActive === false || rawActive === 0 || rawActive === '0' ? 0 : 1;
+    const sortOrder = Number.isFinite(Number(req.body?.sort_order)) ? Number(req.body.sort_order) : 0;
+
+    if (!title) {
+      return res.status(400).json({ success: false, message: 'Judul Link wajib diisi.' });
+    }
+    if (!isValidHttpUrl(url)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Alamat Link harus berupa URL valid yang diawali http:// atau https://.',
+      });
+    }
+    if (!isValidLogoUrl(logoUrl)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Logo harus berupa URL gambar valid (http/https), path lokal, atau file gambar.',
+      });
+    }
+
+    try {
+      const id = req.body?.id ? String(req.body.id).trim() : crypto.randomUUID();
+      const created = createPlaybook({
+        id,
+        title,
+        url,
+        logo_url: logoUrl,
+        is_active: isActive,
+        sort_order: sortOrder,
+      });
+      triggerBackgroundSync();
+      return res.status(201).json({ success: true, data: created, message: 'Playbook berhasil ditambahkan.' });
+    } catch (error) {
+      console.error('Error creating playbook in SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menambahkan Playbook.' });
+    }
+  });
+
+  app.put('/api/admin/playbooks/:id', (req, res) => {
+    const { id } = req.params;
+    const existing = getPlaybookById(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Item Playbook tidak ditemukan.' });
+    }
+
+    const patch: {
+      title?: string;
+      url?: string;
+      logo_url?: string;
+      is_active?: number;
+      sort_order?: number;
+    } = {};
+
+    if (req.body?.title !== undefined) {
+      const title = String(req.body.title).trim();
+      if (!title) {
+        return res.status(400).json({ success: false, message: 'Judul Link tidak boleh kosong.' });
+      }
+      patch.title = title;
+    }
+
+    if (req.body?.url !== undefined) {
+      const url = String(req.body.url).trim();
+      if (!isValidHttpUrl(url)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Alamat Link harus berupa URL valid yang diawali http:// atau https://.',
+        });
+      }
+      patch.url = url;
+    }
+
+    if (req.body?.logo_url !== undefined) {
+      const logoUrl = String(req.body.logo_url).trim();
+      if (!isValidLogoUrl(logoUrl)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Logo harus berupa URL gambar valid (http/https), path lokal, atau file gambar.',
+        });
+      }
+      patch.logo_url = logoUrl;
+    }
+
+    if (req.body?.is_active !== undefined) {
+      patch.is_active =
+        req.body.is_active === false || req.body.is_active === 0 || req.body.is_active === '0' ? 0 : 1;
+    }
+
+    if (req.body?.sort_order !== undefined && Number.isFinite(Number(req.body.sort_order))) {
+      patch.sort_order = Number(req.body.sort_order);
+    }
+
+    try {
+      const updated = updatePlaybook(id, patch);
+      triggerBackgroundSync();
+      return res.json({ success: true, data: updated, message: 'Playbook berhasil diperbarui.' });
+    } catch (error) {
+      console.error('Error updating playbook in SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal memperbarui Playbook.' });
+    }
+  });
+
+  app.patch('/api/admin/playbooks/:id/toggle', (req, res) => {
+    const { id } = req.params;
+    try {
+      const updated = togglePlaybook(id);
+      if (!updated) {
+        return res.status(404).json({ success: false, message: 'Item Playbook tidak ditemukan.' });
+      }
+      triggerBackgroundSync();
+      return res.json({
+        success: true,
+        data: updated,
+        message: updated.is_active === 1 ? 'Playbook diaktifkan.' : 'Playbook dinonaktifkan.',
+      });
+    } catch (error) {
+      console.error('Error toggling playbook in SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal mengubah status Playbook.' });
+    }
+  });
+
+  app.delete('/api/admin/playbooks/:id', (req, res) => {
+    const { id } = req.params;
+    try {
+      const deleted = deletePlaybook(id, true);
+      if (!deleted) {
+        return res.status(404).json({ success: false, message: 'Item Playbook tidak ditemukan.' });
+      }
+      triggerBackgroundSync();
+      return res.json({ success: true, message: 'Playbook berhasil dihapus.' });
+    } catch (error) {
+      console.error('Error deleting playbook from SQLite:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus Playbook.' });
     }
   });
 

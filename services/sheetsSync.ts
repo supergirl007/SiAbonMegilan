@@ -1,22 +1,29 @@
 import { google, sheets_v4 } from 'googleapis';
 import {
+  PLAYBOOK_SHEET_COLUMNS,
   SHEET_SCHEMAS,
   TableName,
   clearProcessedDeletes,
+  countPlaybooks,
   countRows,
   ensureOfficeColumns,
   getOfficeColumnName,
   getPendingDeletes,
+  getPendingPlaybooks,
   getPendingRows,
   getRowByPk,
   getSortedOfficeColumns,
   getTableColumns,
   isOfficeColumn,
+  markPlaybooksSynced,
   markRowsSynced,
   splitOfficeRow,
   updateRowFields,
   upsertMany,
+  upsertPlaybooksFromSheet,
 } from '../db/sqlite.js';
+
+const PLAYBOOK_SHEET_NAME = 'Playbooks';
 
 const SHEETS_CELL_LIMIT = 49_000;
 const SYNC_INTERVAL_MS = Math.max(15_000, Number(process.env.SHEETS_SYNC_INTERVAL_MS || 90_000));
@@ -271,6 +278,219 @@ export async function hydrateFromSheetsIfEmpty(): Promise<void> {
       console.error(`[SheetsSync] Gagal hydrate tabel "${table}":`, err?.message || err);
     }
   }
+
+  // One-time hydration for Playbooks tab -> SQLite playbooks table
+  await hydratePlaybooksFromSheet(sheets, meta);
+}
+
+async function ensurePlaybooksSheetExists(sheets: sheets_v4.Sheets): Promise<number | null> {
+  const meta = sheetMetaCache || (await loadSheetMetadata(sheets));
+  const existingId = meta.get(PLAYBOOK_SHEET_NAME);
+  if (existingId !== undefined) return existingId;
+
+  const spreadsheetId = getSpreadsheetId();
+  try {
+    const createRes = await sheets.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [{ addSheet: { properties: { title: PLAYBOOK_SHEET_NAME } } }],
+      },
+    });
+    const newSheetId = createRes.data.replies?.[0]?.addSheet?.properties?.sheetId;
+    if (newSheetId === undefined || newSheetId === null) return null;
+
+    const lastCol = colIndexToLetter(PLAYBOOK_SHEET_COLUMNS.length - 1);
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${quoteSheetName(PLAYBOOK_SHEET_NAME)}!A1:${lastCol}1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [[...PLAYBOOK_SHEET_COLUMNS]] },
+    });
+
+    meta.set(PLAYBOOK_SHEET_NAME, newSheetId);
+    console.log(`[SheetsSync] Tab "${PLAYBOOK_SHEET_NAME}" berhasil dibuat otomatis.`);
+    return newSheetId;
+  } catch (err: any) {
+    console.error(`[SheetsSync] Gagal membuat sheet "${PLAYBOOK_SHEET_NAME}":`, err?.message || err);
+    sheetMetaCache = null;
+    return null;
+  }
+}
+
+async function getPlaybooksHeaderMap(
+  sheets: sheets_v4.Sheets
+): Promise<{ headers: string[]; lastCol: string; pkColIdx: number } | null> {
+  const spreadsheetId = getSpreadsheetId();
+  const expectedCols = [...PLAYBOOK_SHEET_COLUMNS];
+
+  try {
+    const headerRes = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `${quoteSheetName(PLAYBOOK_SHEET_NAME)}!1:1`,
+    });
+    const existingHeaders = (headerRes.data.values?.[0] || []).map((h) => String(h || '').trim());
+    const headers = existingHeaders.length > 0 ? [...existingHeaders] : [...expectedCols];
+    let headerChanged = existingHeaders.length === 0;
+
+    for (const col of expectedCols) {
+      if (!headers.includes(col)) {
+        headers.push(col);
+        headerChanged = true;
+      }
+    }
+
+    if (headerChanged) {
+      const lastCol = colIndexToLetter(headers.length - 1);
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${quoteSheetName(PLAYBOOK_SHEET_NAME)}!A1:${lastCol}1`,
+        valueInputOption: 'RAW',
+        requestBody: { values: [headers] },
+      });
+    }
+
+    const pkColIdx = headers.indexOf('id');
+    if (pkColIdx === -1) return null;
+
+    return {
+      headers,
+      lastCol: colIndexToLetter(headers.length - 1),
+      pkColIdx,
+    };
+  } catch (err: any) {
+    console.error(`[SheetsSync] Gagal membaca header sheet "${PLAYBOOK_SHEET_NAME}":`, err?.message || err);
+    return null;
+  }
+}
+
+async function hydratePlaybooksFromSheet(
+  sheets: sheets_v4.Sheets,
+  meta: Map<string, number>
+): Promise<void> {
+  try {
+    if (countPlaybooks() > 0) return;
+    if (!meta.has(PLAYBOOK_SHEET_NAME)) return;
+
+    const spreadsheetId = getSpreadsheetId();
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: quoteSheetName(PLAYBOOK_SHEET_NAME),
+    });
+
+    const rows = res.data.values || [];
+    if (rows.length <= 1) return;
+
+    const headers = rows[0].map((h) => String(h || '').trim());
+    const mappedRows: Record<string, unknown>[] = [];
+    for (const rowVals of rows.slice(1)) {
+      const obj: Record<string, unknown> = {};
+      headers.forEach((h, idx) => {
+        if ((PLAYBOOK_SHEET_COLUMNS as readonly string[]).includes(h)) {
+          obj[h] = rowVals[idx] ?? '';
+        }
+      });
+      if (String(obj.id || '').trim()) {
+        mappedRows.push(obj);
+      }
+    }
+
+    if (mappedRows.length > 0) {
+      const inserted = upsertPlaybooksFromSheet(mappedRows);
+      console.log(`[SheetsSync] Hydrated ${inserted} baris dari sheet "${PLAYBOOK_SHEET_NAME}" ke SQLite.`);
+    }
+  } catch (err: any) {
+    console.error(`[SheetsSync] Gagal hydrate "${PLAYBOOK_SHEET_NAME}":`, err?.message || err);
+  }
+}
+
+async function syncPlaybooksToSheet(sheets: sheets_v4.Sheets): Promise<void> {
+  const pending = getPendingPlaybooks(200);
+  if (pending.length === 0) return;
+
+  const sheetId = await ensurePlaybooksSheetExists(sheets);
+  if (sheetId === null) return;
+
+  const headerInfo = await getPlaybooksHeaderMap(sheets);
+  if (!headerInfo) return;
+
+  const { headers, lastCol, pkColIdx } = headerInfo;
+  const spreadsheetId = getSpreadsheetId();
+  const pkColLetter = colIndexToLetter(pkColIdx);
+
+  const existingPkToRowNum = new Map<string, number>();
+  try {
+    const pkRes = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `${quoteSheetName(PLAYBOOK_SHEET_NAME)}!${pkColLetter}2:${pkColLetter}`,
+    });
+    const pkValues = pkRes.data.values || [];
+    pkValues.forEach((cell, i) => {
+      const val = String(cell?.[0] || '').trim();
+      if (val) existingPkToRowNum.set(val, i + 2);
+    });
+  } catch (err: any) {
+    console.error(`[SheetsSync] Gagal membaca PK sheet "${PLAYBOOK_SHEET_NAME}":`, err?.message || err);
+    return;
+  }
+
+  const updateData: sheets_v4.Schema$ValueRange[] = [];
+  const appendValues: string[][] = [];
+  const syncedItems: { id: string; updatedAt: string }[] = [];
+
+  for (const row of pending) {
+    const rowRecord: Record<string, unknown> = {
+      id: row.id,
+      title: row.title,
+      url: row.url,
+      logo_url: row.logo_url,
+      is_active: row.is_active,
+      sort_order: row.sort_order,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+    const rowValues = headers.map((colName) =>
+      (PLAYBOOK_SHEET_COLUMNS as readonly string[]).includes(colName)
+        ? sanitizeForSheet(rowRecord[colName])
+        : ''
+    );
+
+    const existingRowNum = existingPkToRowNum.get(row.id);
+    if (existingRowNum) {
+      updateData.push({
+        range: `${quoteSheetName(PLAYBOOK_SHEET_NAME)}!A${existingRowNum}:${lastCol}${existingRowNum}`,
+        values: [rowValues],
+      });
+    } else {
+      appendValues.push(rowValues);
+    }
+    syncedItems.push({ id: row.id, updatedAt: row.updated_at });
+  }
+
+  try {
+    if (updateData.length > 0) {
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          valueInputOption: 'USER_ENTERED',
+          data: updateData,
+        },
+      });
+    }
+    if (appendValues.length > 0) {
+      await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `${quoteSheetName(PLAYBOOK_SHEET_NAME)}!A1:${lastCol}`,
+        valueInputOption: 'USER_ENTERED',
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: { values: appendValues },
+      });
+    }
+
+    markPlaybooksSynced(syncedItems);
+    console.log(`[SheetsSync] Synced ${syncedItems.length} baris dari "playbooks" ke "${PLAYBOOK_SHEET_NAME}".`);
+  } catch (err: any) {
+    console.error(`[SheetsSync] Gagal push "${PLAYBOOK_SHEET_NAME}" (akan di-retry):`, err?.message || err);
+  }
 }
 
 export interface SheetOfficeMigrationStats {
@@ -439,7 +659,13 @@ async function processPendingDeletes(sheets: sheets_v4.Sheets): Promise<void> {
   const spreadsheetId = getSpreadsheetId();
   const byTable = new Map<TableName, { id: number; pkValue: string }[]>();
 
+  const playbookDeletes: { id: number; pkValue: string }[] = [];
+
   for (const del of pendingDeletes) {
+    if (del.table_name === 'playbooks') {
+      playbookDeletes.push({ id: del.id, pkValue: del.pk_value });
+      continue;
+    }
     if (!(del.table_name in SHEET_SCHEMAS)) {
       clearProcessedDeletes([del.id]);
       continue;
@@ -448,6 +674,51 @@ async function processPendingDeletes(sheets: sheets_v4.Sheets): Promise<void> {
     const list = byTable.get(table) || [];
     list.push({ id: del.id, pkValue: del.pk_value });
     byTable.set(table, list);
+  }
+
+  if (playbookDeletes.length > 0) {
+    const meta = sheetMetaCache || (await loadSheetMetadata(sheets));
+    const sheetId = meta.get(PLAYBOOK_SHEET_NAME);
+    if (sheetId === undefined) {
+      clearProcessedDeletes(playbookDeletes.map((i) => i.id));
+    } else {
+      const headerInfo = await getPlaybooksHeaderMap(sheets);
+      if (headerInfo) {
+        const pkColLetter = colIndexToLetter(headerInfo.pkColIdx);
+        try {
+          const pkRes = await sheets.spreadsheets.values.get({
+            spreadsheetId,
+            range: `${quoteSheetName(PLAYBOOK_SHEET_NAME)}!${pkColLetter}2:${pkColLetter}`,
+          });
+          const pkValues = pkRes.data.values || [];
+          const rowIndexesToDelete = new Set<number>();
+          const targetPks = new Set(playbookDeletes.map((i) => String(i.pkValue).trim()));
+
+          pkValues.forEach((cell, idx) => {
+            const val = String(cell?.[0] || '').trim();
+            if (val && targetPks.has(val)) rowIndexesToDelete.add(idx + 1);
+          });
+
+          if (rowIndexesToDelete.size > 0) {
+            const sortedDesc = Array.from(rowIndexesToDelete).sort((a, b) => b - a);
+            await sheets.spreadsheets.batchUpdate({
+              spreadsheetId,
+              requestBody: {
+                requests: sortedDesc.map((rowIdx) => ({
+                  deleteDimension: {
+                    range: { sheetId, dimension: 'ROWS', startIndex: rowIdx, endIndex: rowIdx + 1 },
+                  },
+                })),
+              },
+            });
+          }
+
+          clearProcessedDeletes(playbookDeletes.map((i) => i.id));
+        } catch (err: any) {
+          console.error(`[SheetsSync] Gagal sync delete "${PLAYBOOK_SHEET_NAME}" (akan di-retry):`, err?.message || err);
+        }
+      }
+    }
   }
 
   for (const [table, items] of byTable.entries()) {
@@ -616,6 +887,9 @@ export async function syncPendingToSheets(): Promise<void> {
           console.error(`[SheetsSync] Gagal push tabel "${table}" (akan di-retry):`, err?.message || err);
         }
       }
+
+      // Sync pending Playbooks rows to the "Playbooks" tab
+      await syncPlaybooksToSheet(sheets);
     } while (needsAnotherPass);
   } finally {
     isSyncing = false;

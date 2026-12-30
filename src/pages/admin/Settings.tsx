@@ -9,6 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
 import ExcelJS from 'exceljs';
 import ActivityScheduleManager from "@/components/ActivityScheduleManager";
+import AdminPlaybooks from "./Playbooks";
 
 import { format } from 'date-fns';
 
@@ -488,6 +489,10 @@ export default function AdminSettings() {
 
         <TabsContent value="kegiatan">
           <ActivityScheduleManager />
+        </TabsContent>
+
+        <TabsContent value="playbook">
+          <AdminPlaybooks />
         </TabsContent>
 
         <TabsContent value="data">
