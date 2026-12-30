@@ -331,7 +331,13 @@ export default function UserProfile() {
         <CardContent className="space-y-4">
           <div>
             <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Kantor / Penempatan</p>
-            <p className="font-medium">{employeeData?.office || 'Puskesmas Induk'}</p>
+            <p className="font-medium">Kantor 1: {employeeData?.office || user.office || 'Puskesmas Induk'}</p>
+            {(employeeData?.office2 || user.office2) && (
+              <p className="font-medium">Kantor 2: {employeeData?.office2 || user.office2}</p>
+            )}
+            {(employeeData?.office3 || user.office3) && (
+              <p className="font-medium">Kantor 3: {employeeData?.office3 || user.office3}</p>
+            )}
           </div>
           <div>
             <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Unit</p>

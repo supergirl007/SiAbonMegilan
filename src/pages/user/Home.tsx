@@ -62,7 +62,7 @@ export default function UserHome() {
   const [isWithinRange, setIsWithinRange] = useState(false);
   const [address, setAddress] = useState<string>('');
 
-  const [user, setUser] = useState<{name: string, nip: string, office: string, office2?: string, unit?: string} | null>(null);
+  const [user, setUser] = useState<{name: string, nip: string, office: string, office2?: string, office3?: string, unit?: string} | null>(null);
   const [settings, setSettings] = useState<any>(null);
   const [hasCheckedIn, setHasCheckedIn] = useState(false);
   const [hasCheckedOut, setHasCheckedOut] = useState(false);
@@ -304,6 +304,32 @@ export default function UserHome() {
         if (empRes && empRes.ok) {
           const data = await empRes.json();
           setEmployees(data);
+          const storedUser = JSON.parse(localStorage.getItem('user') || '{}');
+          if (storedUser?.nip) {
+            const matchedEmp = data.find((e: any) => String(e.nip).trim() === String(storedUser.nip).trim());
+            if (matchedEmp) {
+              const nextOffice = matchedEmp.office || storedUser.office || '';
+              const nextOffice2 = matchedEmp.office2 || storedUser.office2 || '';
+              const nextOffice3 = matchedEmp.office3 || storedUser.office3 || '';
+              const nextUnit = matchedEmp.unit || storedUser.unit || '';
+              if (
+                nextOffice !== (storedUser.office || '') ||
+                nextOffice2 !== (storedUser.office2 || '') ||
+                nextOffice3 !== (storedUser.office3 || '') ||
+                nextUnit !== (storedUser.unit || '')
+              ) {
+                const mergedUser = {
+                  ...storedUser,
+                  office: nextOffice,
+                  office2: nextOffice2,
+                  office3: nextOffice3,
+                  unit: nextUnit,
+                };
+                setUser(mergedUser);
+                localStorage.setItem('user', JSON.stringify(mergedUser));
+              }
+            }
+          }
         }
         if (setRes.ok) {
           const data = await setRes.json();
@@ -945,6 +971,7 @@ export default function UserHome() {
       
       const officeAddress = user?.office?.toLowerCase() || '';
       const officeAddress2 = user?.office2?.toLowerCase() || '';
+      const officeAddress3 = user?.office3?.toLowerCase() || '';
       const locationNameLower = detectedAddress.toLowerCase();
       
       let withinRange = false;
@@ -972,7 +999,11 @@ export default function UserHome() {
         return false;
       };
 
-      if (isNameMatch(officeAddress, locationNameLower) || isNameMatch(officeAddress2, locationNameLower)) {
+      if (
+        isNameMatch(officeAddress, locationNameLower) ||
+        isNameMatch(officeAddress2, locationNameLower) ||
+        isNameMatch(officeAddress3, locationNameLower)
+      ) {
         withinRange = true;
       }
 
@@ -982,9 +1013,12 @@ export default function UserHome() {
         withinRange = locations.some(loc => {
           if (!loc.coordinates) return false;
           
-          // Hanya cek lokasi yang namanya sesuai dengan office atau office2 user
+          // Hanya cek lokasi yang namanya sesuai dengan office, office2, atau office3 user
           const locNameLower = (loc.desa || loc.name || '').toLowerCase();
-          const isUserLocation = isNameMatch(officeAddress, locNameLower) || isNameMatch(officeAddress2, locNameLower);
+          const isUserLocation =
+            isNameMatch(officeAddress, locNameLower) ||
+            isNameMatch(officeAddress2, locNameLower) ||
+            isNameMatch(officeAddress3, locNameLower);
           
           if (!isUserLocation) return false;
 
@@ -1605,6 +1639,7 @@ export default function UserHome() {
                 <p><strong>NIP:</strong> {replacingFriendNip || user.nip}</p>
                 <p><strong>Kantor 1:</strong> {user.office}</p>
                 {user.office2 && <p><strong>Kantor 2:</strong> {user.office2}</p>}
+                {user.office3 && <p><strong>Kantor 3:</strong> {user.office3}</p>}
               </div>
             )}
           </CardHeader>

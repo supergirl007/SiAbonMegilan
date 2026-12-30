@@ -150,6 +150,31 @@ async function startServer() {
     };
   }
 
+  const EXTRA_OFFICE_DELIMITER = ' || ';
+
+  function normalizeOfficeValue(val: unknown): string {
+    const clean = String(val || '').trim();
+    return clean.toLowerCase() === 'none' ? '' : clean;
+  }
+
+  function splitExtraOffices(rawOffice2?: unknown): { office2: string; office3: string } {
+    const raw = String(rawOffice2 || '').trim();
+    if (!raw) return { office2: '', office3: '' };
+    const parts = raw.split(/\s*\|\|\s*/);
+    return {
+      office2: normalizeOfficeValue(parts[0] || ''),
+      office3: normalizeOfficeValue(parts[1] || ''),
+    };
+  }
+
+  function packExtraOffices(office2?: unknown, office3?: unknown): string {
+    const clean2 = normalizeOfficeValue(office2);
+    const clean3 = normalizeOfficeValue(office3);
+    if (clean2 && clean3) return `${clean2}${EXTRA_OFFICE_DELIMITER}${clean3}`;
+    if (clean3) return `${EXTRA_OFFICE_DELIMITER}${clean3}`;
+    return clean2;
+  }
+
   console.log(`[SQLite] Primary persistent database ready at: ${getDbPath()}`);
 
   // One-time hydration from Google Sheets into SQLite ONLY for empty tables
@@ -344,19 +369,32 @@ async function startServer() {
   // --- Employees API ---
   app.get('/api/employees', (_req, res) => {
     try {
-      const employees = getAllRows('Employees').map((row) => ({
-        id: row.id,
-        name: row.name,
-        nip: row.nip,
-        office: row.office,
-        office2: row.office2,
-        email: row.email,
-        gender: row.gender,
-        cluster: row.cluster,
-        unit: row.unit,
-        photoUrl: row.photoUrl,
-        photoUploadCount: row.photoUploadCount ? parseInt(row.photoUploadCount, 10) : 0,
-      }));
+      const userByNip = new Map<string, Record<string, string>>();
+      for (const u of getAllRows('Users')) {
+        const key = String(u.nip || '').trim();
+        if (key) userByNip.set(key, u);
+      }
+
+      const employees = getAllRows('Employees').map((row) => {
+        const empExtras = splitExtraOffices(row.office2);
+        const userRow = userByNip.get(String(row.nip || '').trim());
+        const userExtras = userRow ? splitExtraOffices(userRow.office2) : { office2: '', office3: '' };
+
+        return {
+          id: row.id,
+          name: row.name,
+          nip: row.nip,
+          office: row.office || userRow?.office || '',
+          office2: empExtras.office2 || userExtras.office2,
+          office3: empExtras.office3 || userExtras.office3,
+          email: row.email,
+          gender: row.gender,
+          cluster: row.cluster,
+          unit: row.unit,
+          photoUrl: row.photoUrl,
+          photoUploadCount: row.photoUploadCount ? parseInt(row.photoUploadCount, 10) : 0,
+        };
+      });
       return res.json(employees);
     } catch (error) {
       console.error('Error fetching employees from SQLite:', error);
@@ -369,6 +407,12 @@ async function startServer() {
     const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
     const rawPassword = String(employee.password || defaultPwd || '').trim();
     const hashedPassword = rawPassword ? hashPassword(rawPassword) : '';
+    const packedOffice2 =
+      employee.office3 !== undefined
+        ? packExtraOffices(employee.office2, employee.office3)
+        : normalizeOfficeValue(employee.office2);
+    const cleanOffice = normalizeOfficeValue(employee.office);
+    const cleanNip = String(employee.nip || '').trim();
 
     try {
       const id = employee.id ? String(employee.id) : Date.now().toString();
@@ -377,9 +421,9 @@ async function startServer() {
         {
           id,
           name: employee.name || '',
-          nip: employee.nip || '',
-          office: employee.office || '',
-          office2: employee.office2 || '',
+          nip: cleanNip,
+          office: cleanOffice,
+          office2: packedOffice2,
           email: employee.email || '',
           gender: employee.gender || '',
           cluster: employee.cluster || '',
@@ -390,6 +434,23 @@ async function startServer() {
         },
         0
       );
+
+      // Sync office addresses if a matching Users account already exists
+      if (cleanNip) {
+        const userRow = findRowBy('Users', 'nip', cleanNip);
+        if (userRow) {
+          updateRowFields(
+            'Users',
+            userRow.id,
+            {
+              office: cleanOffice || userRow.office || '',
+              office2: packedOffice2 || userRow.office2 || '',
+            },
+            0
+          );
+        }
+      }
+
       triggerBackgroundSync();
 
       return res.json({
@@ -414,12 +475,16 @@ async function startServer() {
     const baseTime = Date.now();
     const preparedEmployees = employeesData.map((emp: any, idx: number) => {
       const rawPassword = String(emp.password || defaultPwd || '').trim();
+      const packedOffice2 =
+        emp.office3 !== undefined
+          ? packExtraOffices(emp.office2, emp.office3)
+          : normalizeOfficeValue(emp.office2);
       return {
         id: emp.id ? String(emp.id) : String(baseTime + idx),
         name: emp.name || '',
         nip: emp.nip || '',
-        office: emp.office || '',
-        office2: emp.office2 || '',
+        office: normalizeOfficeValue(emp.office),
+        office2: packedOffice2,
         email: emp.email || '',
         gender: emp.gender || '',
         cluster: emp.cluster || '',
@@ -616,14 +681,18 @@ async function startServer() {
       if (!user) {
         const userRow = findRowBy('Users', 'nip', nip);
         if (userRow && verifyPassword(password, userRow.password)) {
+          const userExtras = splitExtraOffices(userRow.office2);
+          const empRow = findRowBy('Employees', 'nip', nip);
+          const empExtras = empRow ? splitExtraOffices(empRow.office2) : { office2: '', office3: '' };
           user = {
             id: userRow.id,
             nip: String(userRow.nip || '').trim(),
             name: userRow.name,
             role: userRow.role || 'user',
-            office: userRow.office,
-            office2: userRow.office2,
-            unit: userRow.unit || '',
+            office: userRow.office || empRow?.office || '',
+            office2: userExtras.office2 || empExtras.office2,
+            office3: userExtras.office3 || empExtras.office3,
+            unit: userRow.unit || empRow?.unit || '',
           };
         }
       }
@@ -632,13 +701,15 @@ async function startServer() {
       if (!user) {
         const empRow = findRowBy('Employees', 'nip', nip);
         if (empRow && verifyPassword(password, empRow.password)) {
+          const empExtras = splitExtraOffices(empRow.office2);
           user = {
             id: empRow.id,
             nip: String(empRow.nip || '').trim(),
             name: empRow.name,
             role: 'user',
             office: empRow.office,
-            office2: empRow.office2,
+            office2: empExtras.office2,
+            office3: empExtras.office3,
             unit: empRow.unit || '',
           };
         }
@@ -760,26 +831,30 @@ async function startServer() {
   });
 
   app.post('/api/register', (req, res) => {
-    const { nip, name, email, password, gender, cluster, unit, desa, office2 } = req.body;
+    const { nip, name, email, password, gender, cluster, unit, desa, office2, office3 } = req.body;
+    const cleanNip = String(nip || '').trim();
 
     // 1. Validate NIP against Employees data
-    const isValidEmployee = Boolean(findRowBy('Employees', 'nip', String(nip || '')));
-    if (!isValidEmployee) {
+    const empRow = findRowBy('Employees', 'nip', cleanNip);
+    if (!empRow) {
       return res.status(400).json({ success: false, message: 'NIP tidak terdaftar sebagai karyawan. Hubungi Admin.' });
     }
 
     // 2. Check if user already exists
-    const userExists = Boolean(findRowBy('Users', 'nip', String(nip || '')));
+    const userExists = Boolean(findRowBy('Users', 'nip', cleanNip));
     if (userExists) {
       return res.status(400).json({ success: false, message: 'NIP sudah terdaftar sebagai user' });
     }
+
+    const cleanOffice1 = normalizeOfficeValue(desa);
+    const packedOffice2 = packExtraOffices(office2, office3);
 
     try {
       upsertRow(
         'Users',
         {
           id: Date.now().toString(),
-          nip: String(nip || '').trim(),
+          nip: cleanNip,
           name: name || '',
           email: email || '',
           role: 'user',
@@ -787,11 +862,20 @@ async function startServer() {
           gender: gender || '',
           cluster: cluster || '',
           unit: unit || '',
-          office: desa || '',
-          office2: office2 || '',
+          office: cleanOffice1,
+          office2: packedOffice2,
         },
         0
       );
+
+      // Sync selected office addresses (1-3) to the matching Employees record
+      const empPatch: Record<string, string> = {};
+      if (cleanOffice1) empPatch.office = cleanOffice1;
+      if (packedOffice2) empPatch.office2 = packedOffice2;
+      if (Object.keys(empPatch).length > 0) {
+        updateRowFields('Employees', empRow.id, empPatch, 0);
+      }
+
       triggerBackgroundSync();
       return res.json({ success: true, message: 'Pendaftaran berhasil' });
     } catch (error) {

@@ -39,6 +39,7 @@ export interface Employee {
   unit?: string;
   office?: string;
   office2?: string;
+  office3?: string;
 }
 
 export interface Shift {

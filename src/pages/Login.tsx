@@ -27,6 +27,7 @@ export default function Login() {
   const [regUnit, setRegUnit] = useState('');
   const [regDesa, setRegDesa] = useState('');
   const [regOffice2, setRegOffice2] = useState('');
+  const [regOffice3, setRegOffice3] = useState('');
 
   // Forgot password state
   const [forgotEmail, setForgotEmail] = useState('');
@@ -193,7 +194,8 @@ export default function Login() {
           cluster: regCluster,
           unit: regUnit,
           desa: regDesa,
-          office2: regOffice2 === 'none' ? '' : regOffice2
+          office2: regOffice2 === 'none' ? '' : regOffice2,
+          office3: regOffice3 === 'none' ? '' : regOffice3
         }),
       });
 
@@ -210,6 +212,7 @@ export default function Login() {
         setRegUnit('');
         setRegDesa('');
         setRegOffice2('');
+        setRegOffice3('');
         setView('login');
       } else {
         toast.error(data.message || 'Pendaftaran gagal');
@@ -618,6 +621,21 @@ export default function Login() {
                   <SelectItem value="none">Tidak Ada</SelectItem>
                   {locations.map((loc) => (
                     <SelectItem key={`loc2-${loc.id}`} value={loc.desa}>{loc.desa}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="regOffice3">Lokasi Kantor 3 (Opsional)</Label>
+              <Select value={regOffice3} onValueChange={setRegOffice3}>
+                <SelectTrigger id="regOffice3">
+                  <SelectValue placeholder="Pilih Lokasi Kantor Ketiga" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">Tidak Ada</SelectItem>
+                  {locations.map((loc) => (
+                    <SelectItem key={`loc3-${loc.id}`} value={loc.desa}>{loc.desa}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
