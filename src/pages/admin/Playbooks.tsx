@@ -43,6 +43,7 @@ interface PlaybookItem {
   logo_url: string;
   is_active: number;
   sort_order: number;
+  open_mode?: 'viewer' | 'external';
   sync_status?: number;
   created_at?: string;
   updated_at?: string;
@@ -54,6 +55,7 @@ interface PlaybookFormState {
   logo_url: string;
   sort_order: string;
   is_active: boolean;
+  open_mode: 'viewer' | 'external';
 }
 
 const EMPTY_FORM: PlaybookFormState = {
@@ -62,6 +64,7 @@ const EMPTY_FORM: PlaybookFormState = {
   logo_url: '',
   sort_order: '0',
   is_active: true,
+  open_mode: 'viewer',
 };
 
 function isValidHttpUrl(value: string): boolean {
@@ -196,6 +199,7 @@ export default function AdminPlaybooks() {
       logo_url: item.logo_url || '',
       sort_order: String(item.sort_order ?? 0),
       is_active: Number(item.is_active) === 1,
+      open_mode: item.open_mode === 'external' ? 'external' : 'viewer',
     });
     if (fileInputRef.current) fileInputRef.current.value = '';
     setIsFormOpen(true);
@@ -257,6 +261,7 @@ export default function AdminPlaybooks() {
         logo_url,
         sort_order: sortOrderNum,
         is_active: form.is_active ? 1 : 0,
+        open_mode: form.open_mode,
       };
       const endpoint = editingItem
         ? `/api/admin/playbooks/${encodeURIComponent(editingItem.id)}`
@@ -407,9 +412,19 @@ export default function AdminPlaybooks() {
                           <TableCell>
                             <div className="flex items-center gap-3 min-w-0">
                               <PlaybookThumbnail src={item.logo_url} title={item.title} />
-                              <span className="font-medium text-slate-900 dark:text-slate-100 truncate max-w-[220px]">
-                                {item.title}
-                              </span>
+                              <div className="min-w-0 flex items-center gap-2">
+                                <span className="font-medium text-slate-900 dark:text-slate-100 truncate max-w-[200px]">
+                                  {item.title}
+                                </span>
+                                {item.open_mode === 'external' && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px] px-1.5 py-0 h-4 shrink-0 text-slate-500 dark:text-slate-400"
+                                  >
+                                    Browser
+                                  </Badge>
+                                )}
+                              </div>
                             </div>
                           </TableCell>
                           <TableCell>
@@ -518,7 +533,10 @@ export default function AdminPlaybooks() {
                             <span className="truncate">{item.url}</span>
                             <ExternalLink className="h-3 w-3 shrink-0" />
                           </a>
-                          <p className="text-[11px] text-slate-400 mt-1">Urutan: {item.sort_order ?? 0}</p>
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            Urutan: {item.sort_order ?? 0}
+                            {item.open_mode === 'external' ? ' · Buka di Browser' : ''}
+                          </p>
                         </div>
                       </div>
                       <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
@@ -654,6 +672,27 @@ export default function AdminPlaybooks() {
                   </div>
                 </div>
               </div>
+            </div>
+
+            <div className="grid gap-1.5">
+              <Label htmlFor="pb-open-mode">Mode Buka Link</Label>
+              <select
+                id="pb-open-mode"
+                value={form.open_mode}
+                onChange={(e) =>
+                  setForm((prev) => ({
+                    ...prev,
+                    open_mode: e.target.value === 'external' ? 'external' : 'viewer',
+                  }))
+                }
+                className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring dark:bg-slate-900 dark:border-slate-700"
+              >
+                <option value="viewer">Tampilkan di Viewer</option>
+                <option value="external">Buka Langsung di Browser</option>
+              </select>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Gunakan &quot;Buka Langsung di Browser&quot; untuk portal pemerintah (.go.id) atau situs yang selalu memblokir iframe.
+              </p>
             </div>
 
             <div className="grid grid-cols-2 gap-4 pt-1">

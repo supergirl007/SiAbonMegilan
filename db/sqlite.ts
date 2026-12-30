@@ -321,11 +321,17 @@ export function initSchema(): void {
       "logo_url" TEXT NOT NULL DEFAULT '',
       "is_active" INTEGER NOT NULL DEFAULT 1,
       "sort_order" INTEGER NOT NULL DEFAULT 0,
+      "open_mode" TEXT NOT NULL DEFAULT 'viewer',
       "sync_status" INTEGER NOT NULL DEFAULT 0,
       "created_at" TEXT NOT NULL DEFAULT (datetime('now')),
       "updated_at" TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+  // Safely add open_mode column to pre-existing playbooks tables without losing data
+  const playbookCols = sqliteDb.prepare('PRAGMA table_info("playbooks")').all() as { name: string }[];
+  if (!playbookCols.some((c) => c.name === 'open_mode')) {
+    sqliteDb.exec(`ALTER TABLE "playbooks" ADD COLUMN "open_mode" TEXT NOT NULL DEFAULT 'viewer';`);
+  }
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_playbooks_sync ON "playbooks" (sync_status);`);
   sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_playbooks_active_order ON "playbooks" (is_active, sort_order, created_at);`);
 
@@ -648,7 +654,14 @@ export const PLAYBOOK_SHEET_COLUMNS = [
   'sort_order',
   'created_at',
   'updated_at',
+  'open_mode',
 ] as const;
+
+export type PlaybookOpenMode = 'viewer' | 'external';
+
+export function normalizePlaybookOpenMode(raw: unknown): PlaybookOpenMode {
+  return String(raw ?? '').trim().toLowerCase() === 'external' ? 'external' : 'viewer';
+}
 
 export interface PlaybookRecord {
   id: string;
@@ -657,6 +670,7 @@ export interface PlaybookRecord {
   logo_url: string;
   is_active: number;
   sort_order: number;
+  open_mode: PlaybookOpenMode;
   sync_status: number;
   created_at: string;
   updated_at: string;
@@ -694,10 +708,12 @@ export function createPlaybook(input: {
   logo_url?: string;
   is_active?: number | boolean;
   sort_order?: number;
+  open_mode?: PlaybookOpenMode | string;
 }): PlaybookRecord {
   const nowIso = new Date().toISOString();
   const isActive = input.is_active === false || input.is_active === 0 ? 0 : 1;
   const sortOrder = Number.isFinite(Number(input.sort_order)) ? Number(input.sort_order) : 0;
+  const openMode = normalizePlaybookOpenMode(input.open_mode);
   const cleanId = String(input.id).trim();
   const cleanTitle = String(input.title).trim();
   const cleanUrl = String(input.url).trim();
@@ -705,10 +721,10 @@ export function createPlaybook(input: {
 
   sqliteDb
     .prepare(
-      `INSERT INTO "playbooks" (id, title, url, logo_url, is_active, sort_order, sync_status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      `INSERT INTO "playbooks" (id, title, url, logo_url, is_active, sort_order, open_mode, sync_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
     )
-    .run(cleanId, cleanTitle, cleanUrl, cleanLogo, isActive, sortOrder, nowIso, nowIso);
+    .run(cleanId, cleanTitle, cleanUrl, cleanLogo, isActive, sortOrder, openMode, nowIso, nowIso);
 
   sqliteDb
     .prepare('DELETE FROM sync_deletes WHERE table_name = ? AND pk_value = ?')
@@ -725,6 +741,7 @@ export function updatePlaybook(
     logo_url?: string;
     is_active?: number | boolean;
     sort_order?: number;
+    open_mode?: PlaybookOpenMode | string;
   }
 ): PlaybookRecord | undefined {
   const existing = getPlaybookById(id);
@@ -743,15 +760,19 @@ export function updatePlaybook(
     patch.sort_order !== undefined && Number.isFinite(Number(patch.sort_order))
       ? Number(patch.sort_order)
       : existing.sort_order;
+  const nextOpenMode =
+    patch.open_mode !== undefined
+      ? normalizePlaybookOpenMode(patch.open_mode)
+      : normalizePlaybookOpenMode(existing.open_mode);
   const nowIso = new Date().toISOString();
 
   sqliteDb
     .prepare(
       `UPDATE "playbooks"
-       SET title = ?, url = ?, logo_url = ?, is_active = ?, sort_order = ?, sync_status = 0, updated_at = ?
+       SET title = ?, url = ?, logo_url = ?, is_active = ?, sort_order = ?, open_mode = ?, sync_status = 0, updated_at = ?
        WHERE id = ?`
     )
-    .run(nextTitle, nextUrl, nextLogo, nextActive, nextSort, nowIso, existing.id);
+    .run(nextTitle, nextUrl, nextLogo, nextActive, nextSort, nextOpenMode, nowIso, existing.id);
 
   return getPlaybookById(existing.id);
 }
@@ -806,14 +827,15 @@ export function markPlaybooksSynced(items: { id: string; updatedAt: string }[]):
 export function upsertPlaybooksFromSheet(rows: Record<string, unknown>[]): number {
   if (rows.length === 0) return 0;
   const stmt = sqliteDb.prepare(`
-    INSERT INTO "playbooks" (id, title, url, logo_url, is_active, sort_order, sync_status, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+    INSERT INTO "playbooks" (id, title, url, logo_url, is_active, sort_order, open_mode, sync_status, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       url = excluded.url,
       logo_url = excluded.logo_url,
       is_active = excluded.is_active,
       sort_order = excluded.sort_order,
+      open_mode = excluded.open_mode,
       sync_status = 1,
       created_at = excluded.created_at,
       updated_at = excluded.updated_at
@@ -831,9 +853,10 @@ export function upsertPlaybooksFromSheet(rows: Record<string, unknown>[]): numbe
       const rawActive = String(row.is_active ?? '1').trim().toLowerCase();
       const isActive = rawActive === '0' || rawActive === 'false' ? 0 : 1;
       const sortOrder = Number.isFinite(Number(row.sort_order)) ? Number(row.sort_order) : 0;
+      const openMode = normalizePlaybookOpenMode(row.open_mode);
       const createdAt = String(row.created_at ?? '').trim() || nowIso;
       const updatedAt = String(row.updated_at ?? '').trim() || nowIso;
-      stmt.run(id, title, url, logoUrl, isActive, sortOrder, createdAt, updatedAt);
+      stmt.run(id, title, url, logoUrl, isActive, sortOrder, openMode, createdAt, updatedAt);
       count++;
     }
   });

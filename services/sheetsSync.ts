@@ -447,6 +447,7 @@ async function syncPlaybooksToSheet(sheets: sheets_v4.Sheets): Promise<void> {
       sort_order: row.sort_order,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      open_mode: row.open_mode === 'external' ? 'external' : 'viewer',
     };
     const rowValues = headers.map((colName) =>
       (PLAYBOOK_SHEET_COLUMNS as readonly string[]).includes(colName)

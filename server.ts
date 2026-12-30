@@ -1,7 +1,9 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
+import dns from 'node:dns/promises';
 import fs from 'fs';
+import net from 'node:net';
 import path from 'path';
 import { Resend } from 'resend';
 import jpeg from 'jpeg-js';
@@ -26,6 +28,7 @@ import {
   getSortedOfficeColumns,
   migrateDelimitedOfficesInSqlite,
   normalizeOfficeValue,
+  normalizePlaybookOpenMode,
   splitOfficeRow,
   togglePlaybook,
   updatePlaybook,
@@ -1948,6 +1951,294 @@ async function startServer() {
     return isValidHttpUrl(clean);
   }
 
+  // --- Embed Check (X-Frame-Options / CSP frame-ancestors) with SSRF Guard & Cache ---
+  interface EmbedCheckResult {
+    embeddable: boolean;
+    reason: string;
+    checkedUrl?: string;
+    status?: number;
+  }
+
+  const EMBED_CHECK_TTL_MS = 10 * 60 * 1000;
+  const EMBED_CHECK_MAX_CACHE = 500;
+  const EMBED_CHECK_TIMEOUT_MS = 3500;
+  const embedCheckCache = new Map<string, { result: EmbedCheckResult; expiresAt: number }>();
+
+  function setEmbedCache(key: string, result: EmbedCheckResult): void {
+    if (embedCheckCache.size >= EMBED_CHECK_MAX_CACHE) {
+      const oldestKey = embedCheckCache.keys().next().value;
+      if (oldestKey !== undefined) embedCheckCache.delete(oldestKey);
+    }
+    embedCheckCache.set(key, { result, expiresAt: Date.now() + EMBED_CHECK_TTL_MS });
+  }
+
+  function isPrivateIpv4(ip: string): boolean {
+    const parts = ip.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 169 && b === 254) return true; // Link-local & cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && parts[2] === 0) return true;
+    if (a === 192 && b === 0 && parts[2] === 2) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+
+  function isPrivateOrLocalIp(rawIp: string): boolean {
+    const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!ip) return true;
+    if (net.isIPv4(ip)) {
+      return isPrivateIpv4(ip);
+    }
+    if (net.isIPv6(ip)) {
+      if (ip === '::' || ip === '::1') return true;
+      if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // Unique local
+      if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
+        return true; // Link-local
+      }
+      if (ip.startsWith('ff')) return true; // Multicast
+      const v4Mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+      if (v4Mapped?.[1]) return isPrivateIpv4(v4Mapped[1]);
+      return false;
+    }
+    return true;
+  }
+
+  function isKnownOfficialEmbedUrl(parsed: URL): boolean {
+    const host = parsed.hostname.toLowerCase();
+    const p = parsed.pathname;
+    if (host === 'drive.google.com') {
+      if (p === '/embeddedfolderview' && parsed.searchParams.get('id')) return true;
+      if (/^\/file\/(?:u\/\d+\/)?d\/[a-zA-Z0-9_-]+\/preview/.test(p)) return true;
+    }
+    if (host === 'docs.google.com') {
+      if (/^\/(document|spreadsheets|presentation)\/(?:u\/\d+\/)?d\/[a-zA-Z0-9_-]+\/preview/.test(p)) return true;
+      if (p === '/gview' && parsed.searchParams.get('embedded') === 'true') return true;
+    }
+    if (host === 'www.youtube.com' && /^\/embed\/[a-zA-Z0-9_-]+/.test(p)) return true;
+    return false;
+  }
+
+  async function validateExternalTargetUrl(rawUrl: string): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { ok: false, reason: 'URL tidak valid.' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, reason: 'Hanya protokol http dan https yang diizinkan.' };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, reason: 'URL dengan kredensial tidak diizinkan.' };
+    }
+
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !hostname ||
+      hostname === 'localhost' ||
+      hostname.endsWith('.localhost') ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal') ||
+      hostname === 'metadata.google.internal'
+    ) {
+      return { ok: false, reason: 'Alamat lokal atau internal tidak diizinkan.' };
+    }
+
+    if (net.isIP(hostname)) {
+      if (isPrivateOrLocalIp(hostname)) {
+        return { ok: false, reason: 'Alamat IP privat atau lokal tidak diizinkan.' };
+      }
+      return { ok: true, url: parsed };
+    }
+
+    try {
+      const addresses = await dns.lookup(hostname, { all: true, verbatim: true });
+      if (!addresses.length) {
+        return { ok: false, reason: 'Domain tidak dapat ditemukan.' };
+      }
+      for (const entry of addresses) {
+        if (isPrivateOrLocalIp(entry.address)) {
+          return { ok: false, reason: 'Domain mengarah ke alamat IP privat atau lokal.' };
+        }
+      }
+      return { ok: true, url: parsed };
+    } catch {
+      return { ok: false, reason: 'Gagal menyelesaikan alamat domain.' };
+    }
+  }
+
+  function inspectFrameHeaders(headers: Headers, requestOrigin: string): EmbedCheckResult {
+    const xfo = (headers.get('x-frame-options') || '').trim();
+    if (xfo) {
+      const upper = xfo.toUpperCase();
+      if (upper.includes('DENY')) {
+        return { embeddable: false, reason: 'Situs memblokir tampilan bingkai (X-Frame-Options: DENY).' };
+      }
+      if (upper.includes('SAMEORIGIN')) {
+        return { embeddable: false, reason: 'Situs hanya mengizinkan tampilan dari domainnya sendiri (SAMEORIGIN).' };
+      }
+      if (upper.includes('ALLOW-FROM')) {
+        if (!requestOrigin || !upper.includes(requestOrigin.toUpperCase())) {
+          return { embeddable: false, reason: 'Situs membatasi domain yang diizinkan menampilkan bingkai.' };
+        }
+      }
+    }
+
+    const csp = headers.get('content-security-policy') || '';
+    if (csp) {
+      const directives = csp.split(';');
+      for (const rawDir of directives) {
+        const dir = rawDir.trim();
+        if (/^frame-ancestors\b/i.test(dir)) {
+          const sources = dir
+            .replace(/^frame-ancestors\s*/i, '')
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
+          const lowerSources = sources.map((s) => s.toLowerCase());
+          if (lowerSources.includes('*')) {
+            continue;
+          }
+          if (lowerSources.includes("'none'")) {
+            return { embeddable: false, reason: "Situs memblokir tampilan bingkai (CSP frame-ancestors 'none')." };
+          }
+          const reqHost = (() => {
+            try {
+              return new URL(requestOrigin).origin.toLowerCase();
+            } catch {
+              return '';
+            }
+          })();
+          const allowed = reqHost && lowerSources.some((src) => src === reqHost);
+          if (!allowed) {
+            return { embeddable: false, reason: 'Situs membatasi embedding melalui kebijakan keamanan CSP.' };
+          }
+        }
+      }
+    }
+
+    return { embeddable: true, reason: 'Situs mengizinkan tampilan di dalam viewer aplikasi.' };
+  }
+
+  async function probeEmbedHeaders(
+    startUrl: string,
+    requestOrigin: string
+  ): Promise<EmbedCheckResult> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), EMBED_CHECK_TIMEOUT_MS);
+    const ua = 'Mozilla/5.0 (compatible; SiAbonMegilanEmbedCheck/1.0)';
+
+    try {
+      let currentUrl = startUrl;
+      for (let hop = 0; hop < 4; hop++) {
+        const validation = await validateExternalTargetUrl(currentUrl);
+        if (validation.ok === false) {
+          return { embeddable: false, reason: (validation as { ok: false; reason: string }).reason, checkedUrl: currentUrl };
+        }
+
+        if (isKnownOfficialEmbedUrl(validation.url)) {
+          return {
+            embeddable: true,
+            reason: 'Tautan menggunakan mode pratinjau/embed resmi.',
+            checkedUrl: validation.url.toString(),
+          };
+        }
+
+        let response: Response | null = null;
+        try {
+          response = await fetch(validation.url.toString(), {
+            method: 'HEAD',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: { 'User-Agent': ua },
+          });
+        } catch (err: any) {
+          if (err?.name === 'AbortError') throw err;
+          response = null;
+        }
+
+        if (!response || [400, 403, 405, 501].includes(response.status)) {
+          try {
+            response = await fetch(validation.url.toString(), {
+              method: 'GET',
+              redirect: 'manual',
+              signal: controller.signal,
+              headers: { 'User-Agent': ua, Range: 'bytes=0-0' },
+            });
+            response.body?.cancel().catch(() => {});
+          } catch (err: any) {
+            if (err?.name === 'AbortError') throw err;
+            return {
+              embeddable: false,
+              reason: 'Tidak dapat menghubungi situs tujuan untuk verifikasi embedding.',
+              checkedUrl: validation.url.toString(),
+            };
+          }
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          if (!location) break;
+          currentUrl = new URL(location, validation.url).toString();
+          continue;
+        }
+
+        const verdict = inspectFrameHeaders(response.headers, requestOrigin);
+        return {
+          ...verdict,
+          checkedUrl: validation.url.toString(),
+          status: response.status,
+        };
+      }
+
+      return {
+        embeddable: false,
+        reason: 'Terlalu banyak pengalihan (redirect) saat memeriksa situs.',
+        checkedUrl: currentUrl,
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return {
+          embeddable: false,
+          reason: 'Waktu verifikasi situs habis (timeout).',
+          checkedUrl: startUrl,
+        };
+      }
+      return {
+        embeddable: false,
+        reason: 'Tidak dapat memverifikasi izin tampilan situs.',
+        checkedUrl: startUrl,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  app.get('/api/playbooks/check-embed', async (req, res) => {
+    const rawUrl = String(req.query?.url || '').trim();
+    if (!rawUrl || !isValidHttpUrl(rawUrl)) {
+      return res.status(400).json({ embeddable: false, reason: 'Parameter url tidak valid.' });
+    }
+
+    const requestOrigin = `${req.protocol}://${req.get('host') || ''}`;
+    const cacheKey = `${rawUrl}|${requestOrigin}`;
+    const cached = embedCheckCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.result);
+    }
+
+    const result = await probeEmbedHeaders(rawUrl, requestOrigin);
+    setEmbedCache(cacheKey, result);
+    return res.json(result);
+  });
+
   // User view: only active items, ordered by sort_order / created_at
   app.get('/api/playbooks', (_req, res) => {
     try {
@@ -1977,6 +2268,7 @@ async function startServer() {
     const rawActive = req.body?.is_active;
     const isActive = rawActive === undefined ? 1 : rawActive === false || rawActive === 0 || rawActive === '0' ? 0 : 1;
     const sortOrder = Number.isFinite(Number(req.body?.sort_order)) ? Number(req.body.sort_order) : 0;
+    const openMode = normalizePlaybookOpenMode(req.body?.open_mode);
 
     if (!title) {
       return res.status(400).json({ success: false, message: 'Judul Link wajib diisi.' });
@@ -2003,6 +2295,7 @@ async function startServer() {
         logo_url: logoUrl,
         is_active: isActive,
         sort_order: sortOrder,
+        open_mode: openMode,
       });
       triggerBackgroundSync();
       return res.status(201).json({ success: true, data: created, message: 'Playbook berhasil ditambahkan.' });
@@ -2025,6 +2318,7 @@ async function startServer() {
       logo_url?: string;
       is_active?: number;
       sort_order?: number;
+      open_mode?: 'viewer' | 'external';
     } = {};
 
     if (req.body?.title !== undefined) {
@@ -2064,6 +2358,10 @@ async function startServer() {
 
     if (req.body?.sort_order !== undefined && Number.isFinite(Number(req.body.sort_order))) {
       patch.sort_order = Number(req.body.sort_order);
+    }
+
+    if (req.body?.open_mode !== undefined) {
+      patch.open_mode = normalizePlaybookOpenMode(req.body.open_mode);
     }
 
     try {
