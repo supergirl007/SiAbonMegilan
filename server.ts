@@ -1070,7 +1070,7 @@ async function startServer() {
     const now = Date.now();
     const cached = geocodeCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
-      return res.json({ address: cached.address, coordinates, source: 'cache' });
+      return res.json({ address: cached.address, coordinates, source: 'cache', provider: 'nominatim-cache' });
     }
 
     try {
@@ -1115,10 +1115,10 @@ async function startServer() {
       }
 
       const address = await requestPromise;
-      return res.json({ address, coordinates, source: 'nominatim' });
+      return res.json({ address, coordinates, source: 'nominatim', provider: 'nominatim' });
     } catch (error) {
       console.warn('[ReverseGeocode] Nominatim fallback ke koordinat:', error instanceof Error ? error.message : error);
-      return res.json({ address: coordinates, coordinates, source: 'coordinates' });
+      return res.json({ address: coordinates, coordinates, source: 'coordinates', provider: 'coordinates-fallback' });
     }
   });
 

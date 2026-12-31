@@ -14,7 +14,16 @@ import { toast } from 'sonner';
 
 import { format } from 'date-fns';
 import { getServerTime } from '@/lib/time';
-import { getHighAccuracyPosition, reverseGeocodeIndonesian } from '@/lib/geolocation';
+import {
+  MAX_ACCEPTABLE_ACCURACY_METERS,
+  calculateHaversineDistanceMeters,
+  evaluateAttendanceLocation,
+  getFreshLocation,
+  isPositionFresh,
+  reverseGeocodeIndonesian,
+  type AttendanceLocationEvaluation,
+  type LocationProvider,
+} from '@/lib/geolocation';
 
 const LEAVE_TYPES = ['izin', 'sakit', 'cuti', 'Cuti', 'dinas_luar'];
 
@@ -54,7 +63,12 @@ export default function UserHome() {
   const navigate = useNavigate();
   const webcamRef = useRef<Webcam>(null);
   const locationRequestIdRef = useRef(0);
-  const [location, setLocation] = useState<{ lat: number; lng: number; accuracy: number } | null>(null);
+  const [location, setLocation] = useState<{ lat: number; lng: number; accuracy: number; timestamp?: number; provider?: LocationProvider } | null>(null);
+  const [locationMeta, setLocationMeta] = useState<{
+    verificationStatus: 'verified' | 'needs_reverification';
+    mismatchReason: string | null;
+    provider: LocationProvider | 'unknown';
+  } | null>(null);
   const [locations, setLocations] = useState<{ id: string; desa: string; kecamatan: string; kabupaten: string; coordinates: string; radius: number }[]>([]);
   const [isLocating, setIsLocating] = useState(true);
   const [canRefresh, setCanRefresh] = useState(false);
@@ -849,7 +863,15 @@ export default function UserHome() {
     return () => intervals.forEach(i => clearInterval(i));
   }, [hasCheckedIn, hasCheckedOut, shiftEndTime, shifts, checkInTime, settings, user, employees, isTambahJaga, selectedFriendNip, replacingFriendNip, holidays]);
 
-  const fetchLocation = async () => {
+  const fetchLocation = async (options?: { forceFresh?: boolean }): Promise<{
+    lat: number;
+    lng: number;
+    accuracy: number;
+    timestamp: number;
+    provider: LocationProvider;
+    address: string;
+    evaluation: AttendanceLocationEvaluation;
+  } | null> => {
     const requestId = ++locationRequestIdRef.current;
 
     setIsLocating(true);
@@ -857,6 +879,7 @@ export default function UserHome() {
     setError(null);
     setAddress('');
     setLocation(null);
+    setLocationMeta(null);
 
     // Enable refresh button after 5 seconds if still locating
     const uiTimer = setTimeout(() => {
@@ -866,39 +889,47 @@ export default function UserHome() {
     }, 5000);
 
     try {
-      const position = await getHighAccuracyPosition({
+      const freshResult = await getFreshLocation({
         targetAccuracy: 35,
         acceptableAccuracy: 100,
         settleWindowMs: 2500,
         maxWaitMs: 12000,
-        onProgress: (preliminary) => {
+        allowNetworkFallback: true,
+        networkTimeoutMs: 8000,
+        onProgress: (preliminary, preliminaryProvider) => {
           if (locationRequestIdRef.current !== requestId) return;
           setLocation({
             lat: preliminary.coords.latitude,
             lng: preliminary.coords.longitude,
             accuracy: preliminary.coords.accuracy,
+            timestamp: preliminary.timestamp,
+            provider: preliminaryProvider,
           });
         },
       });
 
-      if (locationRequestIdRef.current !== requestId) return;
+      if (locationRequestIdRef.current !== requestId) return null;
       clearTimeout(uiTimer);
 
+      const { position, provider } = freshResult;
       const userLat = position.coords.latitude;
       const userLng = position.coords.longitude;
       const accuracy = position.coords.accuracy;
+      const timestamp = position.timestamp;
 
-      // Keep the exact high-accuracy coordinates for both geofence check and geocoder
-      setLocation({ lat: userLat, lng: userLng, accuracy });
+      // Keep the exact fresh coordinates for both geofence check and geocoder
+      setLocation({ lat: userLat, lng: userLng, accuracy, timestamp, provider });
 
-      const geoResult = await reverseGeocodeIndonesian(userLat, userLng);
-      if (locationRequestIdRef.current !== requestId) return;
+      const geoResult = await reverseGeocodeIndonesian(userLat, userLng, {
+        forceRefresh: Boolean(options?.forceFresh),
+      });
+      if (locationRequestIdRef.current !== requestId) return null;
 
       const detectedAddress = geoResult.address || `${userLat.toFixed(5)}, ${userLng.toFixed(5)}`;
       setAddress(detectedAddress);
-      
+
       const assignedOffices: string[] = Array.isArray(user?.offices) && user.offices.length > 0
-        ? user.offices.map((o) => String(o || '').toLowerCase()).filter(Boolean)
+        ? user.offices.map((o) => String(o || '').trim()).filter(Boolean)
         : Object.keys(user || {})
             .filter((k) => /^office\d*$/i.test(k))
             .sort((a, b) => {
@@ -906,95 +937,57 @@ export default function UserHome() {
               const nb = b.toLowerCase() === 'office' ? 1 : parseInt(b.replace(/\D/g, ''), 10) || 99;
               return na - nb;
             })
-            .map((k) => String(user?.[k] || '').toLowerCase())
+            .map((k) => String(user?.[k] || '').trim())
             .filter(Boolean);
-      const locationNameLower = detectedAddress.toLowerCase();
-      
-      let withinRange = false;
-      let closestDistance = Infinity;
-      let activeRadius = 100;
 
-      // 1. Cek berdasarkan kecocokan nama alamat (Name-based Approval)
-      // Jika lokasi terdeteksi (alamat dari geocoding) mengandung nama kantor, izinkan terlepas dari jarak
-      const isNameMatch = (office: string, locName: string) => {
-        if (!office) return false;
-        
-        // Handle common variations
-        const normalize = (str: string) => str.replace(/dibee/g, 'dibe');
-        const normOffice = normalize(office);
-        const normLocName = normalize(locName);
+      // Single source of truth: evaluate office coordinates via Haversine distance
+      // after freshness & horizontal accuracy gates; village name is verification/display only.
+      const evaluation = evaluateAttendanceLocation({
+        lat: userLat,
+        lng: userLng,
+        accuracy,
+        timestamp,
+        provider,
+        detectedAddress,
+        geocodeSource: geoResult.provider || geoResult.source,
+        assignedOffices,
+        locations,
+        mainLocation: settings?.generalSettings?.mainLocation,
+        mainRadiusMeters: 100,
+        maxAcceptableAccuracyMeters: MAX_ACCEPTABLE_ACCURACY_METERS,
+      });
 
-        if (normLocName.includes(normOffice) || normOffice.includes(normLocName)) return true;
-        
-        // Check by significant words to handle cases like "Desa Dibee" vs "Dibe, Kabupaten Lamongan"
-        const ignoreWords = ['desa', 'kecamatan', 'kabupaten', 'provinsi', 'jawa', 'timur', 'barat', 'tengah', 'kota', 'jalan', 'jl', 'raya'];
-        const words = normOffice.split(/[\s,.-]+/).filter(w => w.length > 3 && !ignoreWords.includes(w));
-        for (const word of words) {
-          if (normLocName.includes(word)) return true;
-        }
-        return false;
-      };
-
-      if (assignedOffices.some((off) => isNameMatch(off, locationNameLower))) {
-        withinRange = true;
+      if (evaluation.verificationStatus === 'needs_reverification') {
+        console.warn('[LocationAudit] Perlu verifikasi ulang:', evaluation.auditLog);
       }
 
-      // 2. Cek berdasarkan jarak koordinat ke lokasi (Coordinate-based Approval)
-      // Hanya jika pendekatan nama (Name-based) gagal
-      if (!withinRange) {
-        withinRange = locations.some(loc => {
-          if (!loc.coordinates) return false;
-          
-          // Cek semua lokasi yang namanya sesuai dengan salah satu kantor user (office, office2, office3, ...)
-          const locNameLower = (loc.desa || loc.name || '').toLowerCase();
-          const isUserLocation = assignedOffices.some((off) => isNameMatch(off, locNameLower));
-          
-          if (!isUserLocation) return false;
-
-          const [lat, lng] = loc.coordinates.split(',').map(Number);
-          if (isNaN(lat) || isNaN(lng)) return false;
-          const distance = getDistance(userLat, userLng, lat, lng);
-          
-          if (distance < closestDistance) {
-            closestDistance = distance;
-            activeRadius = loc.radius || 100;
-          }
-          
-          return distance <= (loc.radius || 100);
-        });
-      }
-
-      // Check if within range of main office (Kantor Induk)
-      if (!withinRange && settings?.generalSettings?.mainLocation) {
-        const [mainLat, mainLng] = settings.generalSettings.mainLocation.split(',').map(Number);
-        if (!isNaN(mainLat) && !isNaN(mainLng)) {
-          const distanceToMain = getDistance(userLat, userLng, mainLat, mainLng);
-          if (distanceToMain < closestDistance) {
-            closestDistance = distanceToMain;
-            activeRadius = 100;
-          }
-          if (distanceToMain <= 100) {
-            withinRange = true;
-          }
-        }
-      }
-
-      setIsWithinRange(withinRange);
-      if (!withinRange) {
-      if (closestDistance !== Infinity) {
-        setError(`Berada di luar jangkauan radius (Jarak: ${Math.round(closestDistance)}m, Radius diizinkan: ${activeRadius}m). Akurasi GPS Anda: ±${Math.round(accuracy)}m.`);
-      } else {
-        setError('Lokasi kerja tidak ditemukan di sistem atau pengaturan koordinat tidak valid.');
-      }
-      }
+      setLocationMeta({
+        verificationStatus: evaluation.verificationStatus,
+        mismatchReason: evaluation.mismatchReason,
+        provider,
+      });
+      setIsWithinRange(evaluation.withinRange);
+      setError(evaluation.withinRange ? null : evaluation.message);
       setIsLocating(false);
       setCanRefresh(true);
+
+      return {
+        lat: userLat,
+        lng: userLng,
+        accuracy,
+        timestamp,
+        provider,
+        address: detectedAddress,
+        evaluation,
+      };
     } catch (err: any) {
-      if (locationRequestIdRef.current !== requestId) return;
+      if (locationRequestIdRef.current !== requestId) return null;
       clearTimeout(uiTimer);
       setError(err?.message || 'Gagal mendapatkan lokasi. Pastikan GPS aktif dan izin diberikan.');
+      setIsWithinRange(false);
       setIsLocating(false);
       setCanRefresh(true);
+      return null;
     }
   };
 
@@ -1002,20 +995,35 @@ export default function UserHome() {
     fetchLocation();
   }, [locations, user, settings]);
 
-  const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
-    const R = 6371; // Radius of the earth in km
-    const dLat = (lat2 - lat1) * (Math.PI / 180);
-    const dLon = (lon2 - lon1) * (Math.PI / 180);
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) *
-      Math.sin(dLon / 2) * Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c * 1000; // Distance in meters
-  };
+  const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) =>
+    calculateHaversineDistanceMeters(lat1, lon1, lat2, lon2);
 
   const handleAbsen = async (isEarlyCheckout = false) => {
     if (!webcamRef.current || !location) return;
+
+    // Force a fresh GPS fix if the current reading is stale or low-accuracy
+    let activeLat = location.lat;
+    let activeLng = location.lng;
+    let activeAddress = address;
+
+    if (
+      !isPositionFresh(location.timestamp) ||
+      location.accuracy > MAX_ACCEPTABLE_ACCURACY_METERS ||
+      locationMeta?.verificationStatus === 'needs_reverification'
+    ) {
+      const freshScan = await fetchLocation({ forceFresh: true });
+      if (!freshScan || !freshScan.evaluation.withinRange) {
+        if (freshScan?.evaluation?.message) {
+          toast.error(freshScan.evaluation.message);
+        } else {
+          toast.error('Lokasi terbaru belum valid atau di luar radius. Silakan tekan Refresh.');
+        }
+        return;
+      }
+      activeLat = freshScan.lat;
+      activeLng = freshScan.lng;
+      activeAddress = freshScan.address;
+    }
 
     const imageSrc = webcamRef.current.getScreenshot();
     if (!imageSrc) return;
@@ -1138,7 +1146,7 @@ export default function UserHome() {
           date: submitType === 'out' ? (localStorage.getItem('lastCheckInDate') || format(getServerTime(), 'yyyy-MM-dd')) : format(getServerTime(), 'yyyy-MM-dd'),
           time: getServerTime().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
           type: submitType,
-          location: { lat: location.lat, lng: location.lng, address: address },
+          location: { lat: activeLat, lng: activeLng, address: activeAddress },
           status: statusToSubmit,
           photoUrl: compressedImageSrc,
           shift: nextShift?.name || 'Reguler'
@@ -1689,7 +1697,7 @@ export default function UserHome() {
                     <Button 
                       variant="outline" 
                       size="sm" 
-                      onClick={fetchLocation} 
+                      onClick={() => fetchLocation({ forceFresh: true })} 
                       disabled={isLocating && !canRefresh}
                       className="h-8 border-teal-500/30 text-teal-600 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-500/10 shrink-0"
                     >
@@ -1697,7 +1705,7 @@ export default function UserHome() {
                     </Button>
                   </div>
                   {location && (
-                    <div className="pl-6 text-xs flex items-center gap-2">
+                    <div className="pl-6 text-xs flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span>
                         Akurasi GPS:{' '}
                         <strong
@@ -1722,6 +1730,20 @@ export default function UserHome() {
                           ? 'Cukup Akurat'
                           : 'Kurang Akurat'}
                       </span>
+                      {locationMeta?.provider === 'network-fallback' && !isLocating && (
+                        <>
+                          <span className="text-slate-400">•</span>
+                          <span className="text-amber-600 dark:text-amber-400">Jaringan</span>
+                        </>
+                      )}
+                      {locationMeta?.verificationStatus === 'needs_reverification' && !isLocating && isWithinRange && (
+                        <>
+                          <span className="text-slate-400">•</span>
+                          <span className="text-amber-600 dark:text-amber-400 font-medium">
+                            Perlu verifikasi ulang
+                          </span>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
