@@ -1,10 +1,10 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
-import dns from 'node:dns/promises';
 import fs from 'fs';
-import net from 'node:net';
 import path from 'path';
+import dns from 'dns/promises';
+import net from 'net';
 import { Resend } from 'resend';
 import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
@@ -15,21 +15,13 @@ import {
   createPlaybook,
   deletePlaybook,
   deleteRowByPk,
-  ensureOfficeColumns,
   findRowBy,
   getActivePlaybooks,
   getAllPlaybooks,
   getAllRows,
   getDbPath,
-  getOfficeColumnName,
-  getOfficeColumnSlot,
   getPlaybookById,
   getRowByPk,
-  getSortedOfficeColumns,
-  migrateDelimitedOfficesInSqlite,
-  normalizeOfficeValue,
-  normalizePlaybookOpenMode,
-  splitOfficeRow,
   togglePlaybook,
   updatePlaybook,
   updateRowFields,
@@ -38,7 +30,6 @@ import {
 } from './db/sqlite.js';
 import {
   hydrateFromSheetsIfEmpty,
-  migrateDelimitedOfficesInSheets,
   startSheetsSyncWorker,
   triggerBackgroundSync,
 } from './services/sheetsSync.js';
@@ -168,119 +159,35 @@ async function startServer() {
     };
   }
 
-  /**
-   * Builds normalized separate-column office fields (office, office2, office3, ...)
-   * from either an `offices` array OR individual body fields (office/desa, office2, office3, ...).
-   * Never joins multiple offices with '||'.
-   */
-  function buildOfficeFields(input: Record<string, any>): {
-    fields: Record<string, string>;
-    offices: string[];
-    maxSlot: number;
-  } {
-    const fields: Record<string, string> = {};
+  const EXTRA_OFFICE_DELIMITER = ' || ';
 
-    if (Array.isArray(input?.offices)) {
-      const cleanList = input.offices.map(normalizeOfficeValue);
-      while (cleanList.length > 0 && !cleanList[cleanList.length - 1]) {
-        cleanList.pop();
-      }
-      const maxSlot = Math.max(3, cleanList.length);
-      for (let slot = 1; slot <= maxSlot; slot++) {
-        fields[getOfficeColumnName(slot)] = cleanList[slot - 1] ?? '';
-      }
-      return {
-        fields,
-        offices: cleanList.filter(Boolean),
-        maxSlot,
-      };
-    }
+  function normalizeOfficeValue(val: unknown): string {
+    const clean = String(val || '').trim();
+    return clean.toLowerCase() === 'none' ? '' : clean;
+  }
 
-    // Read individual office/desa/office2/office3/office4... fields
-    const rawBySlot = new Map<number, string>();
-    if (input?.office !== undefined || input?.desa !== undefined) {
-      rawBySlot.set(1, normalizeOfficeValue(input.office ?? input.desa));
-    }
-    for (const key of Object.keys(input || {})) {
-      const match = key.match(/^office(\d+)$/i);
-      if (match) {
-        const slot = parseInt(match[1], 10);
-        if (slot >= 1) rawBySlot.set(slot, normalizeOfficeValue(input[key]));
-      }
-    }
-
-    const tempCols = Array.from(rawBySlot.keys())
-      .sort((a, b) => a - b)
-      .map(getOfficeColumnName);
-    const tempObj: Record<string, unknown> = {};
-    for (const [slot, val] of rawBySlot.entries()) {
-      tempObj[getOfficeColumnName(slot)] = val;
-    }
-
-    // Safety net: if a caller ever passes a '||' string, expand cleanly into separate columns
-    const split = splitOfficeRow(tempObj, tempCols.length > 0 ? tempCols : ['office', 'office2', 'office3']);
-    const maxSlot = Math.max(3, split.maxSlot);
-    for (let slot = 1; slot <= maxSlot; slot++) {
-      const col = getOfficeColumnName(slot);
-      fields[col] = split.fields[col] ?? '';
-    }
+  function splitExtraOffices(rawOffice2?: unknown): { office2: string; office3: string } {
+    const raw = String(rawOffice2 || '').trim();
+    if (!raw) return { office2: '', office3: '' };
+    const parts = raw.split(/\s*\|\|\s*/);
     return {
-      fields,
-      offices: split.offices,
-      maxSlot,
+      office2: normalizeOfficeValue(parts[0] || ''),
+      office3: normalizeOfficeValue(parts[1] || ''),
     };
   }
 
-  /**
-   * Serializes separate office columns from one or two rows (primary + optional fallback)
-   * into { office, office2, office3, ..., offices: string[] }.
-   */
-  function serializeOfficeFields(
-    primaryRow: Record<string, string> | undefined,
-    fallbackRow?: Record<string, string> | undefined
-  ): Record<string, any> & { office: string; office2: string; office3: string; offices: string[] } {
-    const allCols = new Set<string>(['office', 'office2', 'office3']);
-    for (const row of [primaryRow, fallbackRow]) {
-      if (!row) continue;
-      for (const col of getSortedOfficeColumns(Object.keys(row))) {
-        allCols.add(col);
-      }
-    }
-
-    const sortedCols = Array.from(allCols).sort((a, b) => getOfficeColumnSlot(a) - getOfficeColumnSlot(b));
-    const result: Record<string, any> = {
-      office: '',
-      office2: '',
-      office3: '',
-      offices: [] as string[],
-    };
-    const seen = new Set<string>();
-
-    for (const col of sortedCols) {
-      const primaryVal = primaryRow ? normalizeOfficeValue(primaryRow[col]) : '';
-      const fallbackVal = fallbackRow ? normalizeOfficeValue(fallbackRow[col]) : '';
-      const resolved = primaryVal || fallbackVal;
-      result[col] = resolved;
-      if (resolved) {
-        const lower = resolved.toLowerCase();
-        if (!seen.has(lower)) {
-          seen.add(lower);
-          result.offices.push(resolved);
-        }
-      }
-    }
-
-    return result as Record<string, any> & { office: string; office2: string; office3: string; offices: string[] };
+  function packExtraOffices(office2?: unknown, office3?: unknown): string {
+    const clean2 = normalizeOfficeValue(office2);
+    const clean3 = normalizeOfficeValue(office3);
+    if (clean2 && clean3) return `${clean2}${EXTRA_OFFICE_DELIMITER}${clean3}`;
+    if (clean3) return `${EXTRA_OFFICE_DELIMITER}${clean3}`;
+    return clean2;
   }
 
   console.log(`[SQLite] Primary persistent database ready at: ${getDbPath()}`);
 
   // One-time hydration from Google Sheets into SQLite ONLY for empty tables
   await hydrateFromSheetsIfEmpty();
-
-  // One-time idempotent migrations to split any legacy '||' office strings into separate columns
-  migrateDelimitedOfficesInSqlite(false);
-  await migrateDelimitedOfficesInSheets(false);
 
   function getEnvInitialAdmin() {
     const nip = (process.env.INITIAL_ADMIN_NIP || '').trim();
@@ -361,7 +268,6 @@ async function startServer() {
               unit: '',
               office: envUser.office,
               office2: '',
-              office3: '',
             },
             0
           );
@@ -378,7 +284,6 @@ async function startServer() {
               nip: envUser.nip,
               office: envUser.office,
               office2: '',
-              office3: '',
               email: envUser.email,
               gender: '',
               cluster: '',
@@ -480,14 +385,17 @@ async function startServer() {
       }
 
       const employees = getAllRows('Employees').map((row) => {
+        const empExtras = splitExtraOffices(row.office2);
         const userRow = userByNip.get(String(row.nip || '').trim());
-        const officeData = serializeOfficeFields(row, userRow);
+        const userExtras = userRow ? splitExtraOffices(userRow.office2) : { office2: '', office3: '' };
 
         return {
           id: row.id,
           name: row.name,
           nip: row.nip,
-          ...officeData,
+          office: row.office || userRow?.office || '',
+          office2: empExtras.office2 || userExtras.office2,
+          office3: empExtras.office3 || userExtras.office3,
           email: row.email,
           gender: row.gender,
           cluster: row.cluster,
@@ -508,13 +416,14 @@ async function startServer() {
     const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
     const rawPassword = String(employee.password || defaultPwd || '').trim();
     const hashedPassword = rawPassword ? hashPassword(rawPassword) : '';
-    const { fields: officeFields, maxSlot } = buildOfficeFields(employee);
+    const packedOffice2 =
+      employee.office3 !== undefined
+        ? packExtraOffices(employee.office2, employee.office3)
+        : normalizeOfficeValue(employee.office2);
+    const cleanOffice = normalizeOfficeValue(employee.office);
     const cleanNip = String(employee.nip || '').trim();
 
     try {
-      ensureOfficeColumns('Employees', maxSlot);
-      ensureOfficeColumns('Users', maxSlot);
-
       const id = employee.id ? String(employee.id) : Date.now().toString();
       upsertRow(
         'Employees',
@@ -522,7 +431,8 @@ async function startServer() {
           id,
           name: employee.name || '',
           nip: cleanNip,
-          ...officeFields,
+          office: cleanOffice,
+          office2: packedOffice2,
           email: employee.email || '',
           gender: employee.gender || '',
           cluster: employee.cluster || '',
@@ -534,17 +444,19 @@ async function startServer() {
         0
       );
 
-      // Sync separate office columns to matching Users account if it exists
+      // Sync office addresses if a matching Users account already exists
       if (cleanNip) {
         const userRow = findRowBy('Users', 'nip', cleanNip);
         if (userRow) {
-          const userOfficePatch: Record<string, string> = {};
-          for (const [col, val] of Object.entries(officeFields)) {
-            if (val) userOfficePatch[col] = val;
-          }
-          if (Object.keys(userOfficePatch).length > 0) {
-            updateRowFields('Users', userRow.id, userOfficePatch, 0);
-          }
+          updateRowFields(
+            'Users',
+            userRow.id,
+            {
+              office: cleanOffice || userRow.office || '',
+              office2: packedOffice2 || userRow.office2 || '',
+            },
+            0
+          );
         }
       }
 
@@ -570,17 +482,18 @@ async function startServer() {
 
     const defaultPwd = (process.env.DEFAULT_EMPLOYEE_PASSWORD || '').trim();
     const baseTime = Date.now();
-    let maxSlotNeeded = 3;
-
     const preparedEmployees = employeesData.map((emp: any, idx: number) => {
       const rawPassword = String(emp.password || defaultPwd || '').trim();
-      const { fields: officeFields, maxSlot } = buildOfficeFields(emp);
-      if (maxSlot > maxSlotNeeded) maxSlotNeeded = maxSlot;
+      const packedOffice2 =
+        emp.office3 !== undefined
+          ? packExtraOffices(emp.office2, emp.office3)
+          : normalizeOfficeValue(emp.office2);
       return {
         id: emp.id ? String(emp.id) : String(baseTime + idx),
         name: emp.name || '',
         nip: emp.nip || '',
-        ...officeFields,
+        office: normalizeOfficeValue(emp.office),
+        office2: packedOffice2,
         email: emp.email || '',
         gender: emp.gender || '',
         cluster: emp.cluster || '',
@@ -592,7 +505,6 @@ async function startServer() {
     });
 
     try {
-      ensureOfficeColumns('Employees', maxSlotNeeded);
       upsertMany('Employees', preparedEmployees, 0);
       triggerBackgroundSync();
       return res.json({ success: true, message: `${employeesData.length} karyawan berhasil ditambahkan` });
@@ -778,14 +690,17 @@ async function startServer() {
       if (!user) {
         const userRow = findRowBy('Users', 'nip', nip);
         if (userRow && verifyPassword(password, userRow.password)) {
+          const userExtras = splitExtraOffices(userRow.office2);
           const empRow = findRowBy('Employees', 'nip', nip);
-          const officeData = serializeOfficeFields(userRow, empRow);
+          const empExtras = empRow ? splitExtraOffices(empRow.office2) : { office2: '', office3: '' };
           user = {
             id: userRow.id,
             nip: String(userRow.nip || '').trim(),
             name: userRow.name,
             role: userRow.role || 'user',
-            ...officeData,
+            office: userRow.office || empRow?.office || '',
+            office2: userExtras.office2 || empExtras.office2,
+            office3: userExtras.office3 || empExtras.office3,
             unit: userRow.unit || empRow?.unit || '',
           };
         }
@@ -795,13 +710,15 @@ async function startServer() {
       if (!user) {
         const empRow = findRowBy('Employees', 'nip', nip);
         if (empRow && verifyPassword(password, empRow.password)) {
-          const officeData = serializeOfficeFields(empRow);
+          const empExtras = splitExtraOffices(empRow.office2);
           user = {
             id: empRow.id,
             nip: String(empRow.nip || '').trim(),
             name: empRow.name,
             role: 'user',
-            ...officeData,
+            office: empRow.office,
+            office2: empExtras.office2,
+            office3: empExtras.office3,
             unit: empRow.unit || '',
           };
         }
@@ -923,7 +840,7 @@ async function startServer() {
   });
 
   app.post('/api/register', (req, res) => {
-    const { nip, name, email, password, gender, cluster, unit } = req.body;
+    const { nip, name, email, password, gender, cluster, unit, desa, office2, office3 } = req.body;
     const cleanNip = String(nip || '').trim();
 
     // 1. Validate NIP against Employees data
@@ -938,12 +855,10 @@ async function startServer() {
       return res.status(400).json({ success: false, message: 'NIP sudah terdaftar sebagai user' });
     }
 
-    const { fields: officeFields, maxSlot } = buildOfficeFields(req.body || {});
+    const cleanOffice1 = normalizeOfficeValue(desa);
+    const packedOffice2 = packExtraOffices(office2, office3);
 
     try {
-      ensureOfficeColumns('Users', maxSlot);
-      ensureOfficeColumns('Employees', maxSlot);
-
       upsertRow(
         'Users',
         {
@@ -956,16 +871,16 @@ async function startServer() {
           gender: gender || '',
           cluster: cluster || '',
           unit: unit || '',
-          ...officeFields,
+          office: cleanOffice1,
+          office2: packedOffice2,
         },
         0
       );
 
-      // Sync selected separate office columns (office, office2, office3, ...) to matching Employees row
+      // Sync selected office addresses (1-3) to the matching Employees record
       const empPatch: Record<string, string> = {};
-      for (const [col, val] of Object.entries(officeFields)) {
-        if (val) empPatch[col] = val;
-      }
+      if (cleanOffice1) empPatch.office = cleanOffice1;
+      if (packedOffice2) empPatch.office2 = packedOffice2;
       if (Object.keys(empPatch).length > 0) {
         updateRowFields('Employees', empRow.id, empPatch, 0);
       }
@@ -980,146 +895,6 @@ async function startServer() {
 
   app.get('/api/time', (_req, res) => {
     res.json({ timestamp: Date.now() });
-  });
-
-  // --- Reverse Geocoding Proxy (OSM Nominatim with 4-decimal ~11m cache) ---
-  const GEOCODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-  const GEOCODE_CACHE_MAX = 2000;
-  const geocodeCache = new Map<string, { address: string; expiresAt: number }>();
-  const geocodeInFlight = new Map<string, Promise<string>>();
-
-  function normalizeGeoCompare(value: string): string {
-    return value
-      .toLowerCase()
-      .replace(/^(dusun|dsn\.?|kampung|kp\.?|desa|kelurahan|kel\.?|kecamatan|kec\.?|kabupaten|kab\.?|kota)\s+/i, '')
-      .replace(/\bdibee\b/g, 'dibe')
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
-  }
-
-  function formatIndonesianGeoAddress(data: any, lat: number, lng: number): string {
-    const coordFallback = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-    const addr = data?.address;
-    if (!addr || typeof addr !== 'object') {
-      return data?.display_name
-        ? String(data.display_name).replace(/\bDibe\b/g, 'Dibee').trim()
-        : coordFallback;
-    }
-
-    const dusunRaw =
-      addr.hamlet || addr.neighbourhood || addr.quarter || addr.isolated_dwelling || '';
-    const desaRaw =
-      addr.village || addr.suburb || addr.town || addr.city_district || '';
-    const explicitKecamatan = addr.municipality || addr.city_district || addr.district || '';
-    const hasSeparateRegency = Boolean(addr.city || addr.regency);
-    const kecamatanRaw = explicitKecamatan || (hasSeparateRegency ? addr.county || '' : '');
-    const kabupatenRaw =
-      addr.city ||
-      addr.regency ||
-      (addr.county && normalizeGeoCompare(addr.county) !== normalizeGeoCompare(kecamatanRaw)
-        ? addr.county
-        : '');
-
-    const seen = new Set<string>();
-    const parts: string[] = [];
-
-    const hasPrefix = (value: string, prefixes: string[]) => {
-      const lower = value.toLowerCase();
-      return prefixes.some((p) => lower.startsWith(p));
-    };
-
-    const pushUnique = (raw: string, formatFn?: (clean: string) => string) => {
-      const clean = String(raw || '').replace(/\bDibe\b/g, 'Dibee').replace(/\s+/g, ' ').trim();
-      if (!clean) return;
-      const key = normalizeGeoCompare(clean);
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      parts.push(formatFn ? formatFn(clean) : clean);
-    };
-
-    pushUnique(dusunRaw, (val) =>
-      hasPrefix(val, ['dusun', 'dsn', 'kampung', 'kp']) ? val : `Dusun ${val}`
-    );
-    pushUnique(desaRaw, (val) =>
-      hasPrefix(val, ['desa', 'kelurahan', 'kel.', 'kel ']) ? val : `Desa ${val}`
-    );
-    pushUnique(kecamatanRaw, (val) =>
-      hasPrefix(val, ['kecamatan', 'kec.', 'kec ']) ? val : `Kec. ${val}`
-    );
-    pushUnique(kabupatenRaw);
-
-    if (parts.length > 0) {
-      return parts.join(', ');
-    }
-
-    return data?.display_name
-      ? String(data.display_name).replace(/\bDibe\b/g, 'Dibee').trim()
-      : coordFallback;
-  }
-
-  app.get('/api/reverse-geocode', async (req, res) => {
-    const lat = Number(req.query.lat);
-    const lng = Number(req.query.lng);
-
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-      return res.status(400).json({ error: 'Koordinat lat/lng tidak valid' });
-    }
-
-    const coordinates = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`; // ~11m grid
-    const now = Date.now();
-    const cached = geocodeCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return res.json({ address: cached.address, coordinates, source: 'cache' });
-    }
-
-    try {
-      let requestPromise = geocodeInFlight.get(cacheKey);
-      if (!requestPromise) {
-        requestPromise = (async () => {
-          const url =
-            `https://nominatim.openstreetmap.org/reverse?format=json` +
-            `&lat=${encodeURIComponent(lat.toFixed(6))}` +
-            `&lon=${encodeURIComponent(lng.toFixed(6))}` +
-            `&zoom=18&addressdetails=1&accept-language=id`;
-
-          const response = await fetch(url, {
-            headers: {
-              'User-Agent': 'SiAbonMegilan/1.0 (+https://siabonmegilan.qzz.io; contact: noreplay@siabonmegilan.qzz.io)',
-              'Accept-Language': 'id',
-            },
-            signal: AbortSignal.timeout(8000),
-          });
-
-          if (!response.ok) {
-            throw new Error(`Nominatim HTTP ${response.status}`);
-          }
-
-          const data = await response.json();
-          const formatted = formatIndonesianGeoAddress(data, lat, lng);
-
-          if (geocodeCache.size >= GEOCODE_CACHE_MAX) {
-            const oldestKey = geocodeCache.keys().next().value;
-            if (oldestKey) geocodeCache.delete(oldestKey);
-          }
-          geocodeCache.set(cacheKey, {
-            address: formatted,
-            expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS,
-          });
-
-          return formatted;
-        })().finally(() => {
-          geocodeInFlight.delete(cacheKey);
-        });
-        geocodeInFlight.set(cacheKey, requestPromise);
-      }
-
-      const address = await requestPromise;
-      return res.json({ address, coordinates, source: 'nominatim' });
-    } catch (error) {
-      console.warn('[ReverseGeocode] Nominatim fallback ke koordinat:', error instanceof Error ? error.message : error);
-      return res.json({ address: coordinates, coordinates, source: 'coordinates' });
-    }
   });
 
   // --- Attendance API ---
@@ -1563,23 +1338,12 @@ async function startServer() {
 
   app.get('/api/users', (_req, res) => {
     try {
-      const empByNip = new Map<string, Record<string, string>>();
-      for (const e of getAllRows('Employees')) {
-        const key = String(e.nip || '').trim();
-        if (key) empByNip.set(key, e);
-      }
-
-      const users = getAllRows('Users').map((u) => {
-        const empRow = empByNip.get(String(u.nip || '').trim());
-        const officeData = serializeOfficeFields(u, empRow);
-        return {
-          id: u.id,
-          nip: u.nip,
-          name: u.name,
-          role: u.role,
-          ...officeData,
-        };
-      });
+      const users = getAllRows('Users').map((u) => ({
+        id: u.id,
+        nip: u.nip,
+        name: u.name,
+        role: u.role,
+      }));
       return res.json(users);
     } catch (error) {
       console.error('Error fetching users from SQLite:', error);
@@ -1933,460 +1697,470 @@ async function startServer() {
     }
   });
 
-  // --- Playbook (In-App Link Hub) API ---
-  function isValidHttpUrl(rawUrl: string): boolean {
+  // --- Playbooks API (Linktree-style Hub) ---
+  const isValidHttpUrl = (raw: string): boolean => {
     try {
-      const parsed = new URL(String(rawUrl || '').trim());
+      const parsed = new URL(raw);
       return parsed.protocol === 'http:' || parsed.protocol === 'https:';
     } catch {
       return false;
     }
-  }
+  };
 
-  function isValidLogoUrl(rawLogo: string): boolean {
-    const clean = String(rawLogo || '').trim();
+  const isValidLogoUrl = (raw: string): boolean => {
+    const clean = raw.trim();
     if (!clean) return true;
-    if (clean.startsWith('data:image/')) return true;
-    if (clean.startsWith('/')) return true;
-    return isValidHttpUrl(clean);
-  }
-
-  // --- Embed Check (X-Frame-Options / CSP frame-ancestors) with SSRF Guard & Cache ---
-  interface EmbedCheckResult {
-    embeddable: boolean;
-    reason: string;
-    checkedUrl?: string;
-    status?: number;
-  }
-
-  const EMBED_CHECK_TTL_MS = 10 * 60 * 1000;
-  const EMBED_CHECK_MAX_CACHE = 500;
-  const EMBED_CHECK_TIMEOUT_MS = 3500;
-  const embedCheckCache = new Map<string, { result: EmbedCheckResult; expiresAt: number }>();
-
-  function setEmbedCache(key: string, result: EmbedCheckResult): void {
-    if (embedCheckCache.size >= EMBED_CHECK_MAX_CACHE) {
-      const oldestKey = embedCheckCache.keys().next().value;
-      if (oldestKey !== undefined) embedCheckCache.delete(oldestKey);
+    if (clean.length > 200_000) return false;
+    if (clean.startsWith('data:image/')) {
+      return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(clean);
     }
-    embedCheckCache.set(key, { result, expiresAt: Date.now() + EMBED_CHECK_TTL_MS });
-  }
+    if (clean.startsWith('/') && !clean.startsWith('//')) {
+      return true;
+    }
+    return isValidHttpUrl(clean);
+  };
 
-  function isPrivateIpv4(ip: string): boolean {
-    const parts = ip.split('.').map((p) => Number(p));
+  // --- Embed-check cache & SSRF guard for Playbook In-App Viewer ---
+  const EMBED_CHECK_CACHE_TTL_MS = 10 * 60 * 1000;
+  const EMBED_CHECK_CACHE_MAX = 300;
+  const EMBED_CHECK_TIMEOUT_MS = 3500;
+  const embedCheckCache = new Map<
+    string,
+    { embeddable: boolean; reason: string; expiresAt: number }
+  >();
+
+  const isPrivateIpv4 = (ip: string): boolean => {
+    const parts = ip.split('.').map((n) => Number(n));
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
       return true;
     }
     const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 0 || a === 10 || a === 127) return true; // unspecified, RFC1918, loopback
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+    if (a === 192 && b === 168) return true; // RFC1918
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a === 169 && b === 254) return true; // Link-local & cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 0 && parts[2] === 0) return true;
-    if (a === 192 && b === 0 && parts[2] === 2) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a >= 224) return true; // Multicast & reserved
+    if (a >= 224) return true; // multicast & reserved
     return false;
-  }
+  };
 
-  function isPrivateOrLocalIp(rawIp: string): boolean {
-    const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
-    if (!ip) return true;
-    if (net.isIPv4(ip)) {
-      return isPrivateIpv4(ip);
-    }
-    if (net.isIPv6(ip)) {
-      if (ip === '::' || ip === '::1') return true;
-      if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // Unique local
-      if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
-        return true; // Link-local
-      }
-      if (ip.startsWith('ff')) return true; // Multicast
-      const v4Mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-      if (v4Mapped?.[1]) return isPrivateIpv4(v4Mapped[1]);
+  const isPrivateIp = (ip: string): boolean => {
+    const clean = ip.trim().toLowerCase();
+    const version = net.isIP(clean);
+    if (version === 4) return isPrivateIpv4(clean);
+    if (version === 6) {
+      if (clean === '::' || clean === '::1') return true;
+      // IPv4-mapped IPv6 e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1
+      const mappedMatch = clean.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+      if (mappedMatch?.[1]) return isPrivateIpv4(mappedMatch[1]);
+      if (clean.startsWith('::ffff:') || clean.startsWith('64:ff9b::')) return true;
+      // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+      if (/^(fc|fd|fe8|fe9|fea|feb|ff)/.test(clean)) return true;
       return false;
     }
     return true;
-  }
+  };
 
-  function isKnownOfficialEmbedUrl(parsed: URL): boolean {
-    const host = parsed.hostname.toLowerCase();
-    const p = parsed.pathname;
-    if (host === 'drive.google.com') {
-      if (p === '/embeddedfolderview' && parsed.searchParams.get('id')) return true;
-      if (/^\/file\/(?:u\/\d+\/)?d\/[a-zA-Z0-9_-]+\/preview/.test(p)) return true;
+  const isBlockedHostname = (hostname: string): boolean => {
+    const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!lower) return true;
+    if (
+      lower === 'localhost' ||
+      lower.endsWith('.localhost') ||
+      lower.endsWith('.local') ||
+      lower.endsWith('.internal') ||
+      lower === 'metadata.google.internal'
+    ) {
+      return true;
     }
-    if (host === 'docs.google.com') {
-      if (/^\/(document|spreadsheets|presentation)\/(?:u\/\d+\/)?d\/[a-zA-Z0-9_-]+\/preview/.test(p)) return true;
-      if (p === '/gview' && parsed.searchParams.get('embedded') === 'true') return true;
+    if (net.isIP(lower)) {
+      return isPrivateIp(lower);
     }
-    if (host === 'www.youtube.com' && /^\/embed\/[a-zA-Z0-9_-]+/.test(p)) return true;
     return false;
-  }
+  };
 
-  async function validateExternalTargetUrl(rawUrl: string): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+  const validateExternalTargetUrl = async (
+    rawUrl: string
+  ): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> => {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
     } catch {
       return { ok: false, reason: 'URL tidak valid.' };
     }
+
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, reason: 'Hanya protokol http dan https yang diizinkan.' };
-    }
-    if (parsed.username || parsed.password) {
-      return { ok: false, reason: 'URL dengan kredensial tidak diizinkan.' };
+      return { ok: false, reason: 'Hanya protokol http/https yang diizinkan.' };
     }
 
-    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (
-      !hostname ||
-      hostname === 'localhost' ||
-      hostname.endsWith('.localhost') ||
-      hostname.endsWith('.local') ||
-      hostname.endsWith('.internal') ||
-      hostname === 'metadata.google.internal'
-    ) {
-      return { ok: false, reason: 'Alamat lokal atau internal tidak diizinkan.' };
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (isBlockedHostname(host)) {
+      return { ok: false, reason: 'Host lokal atau jaringan privat tidak diizinkan.' };
     }
 
-    if (net.isIP(hostname)) {
-      if (isPrivateOrLocalIp(hostname)) {
-        return { ok: false, reason: 'Alamat IP privat atau lokal tidak diizinkan.' };
-      }
-      return { ok: true, url: parsed };
-    }
-
-    try {
-      const addresses = await dns.lookup(hostname, { all: true, verbatim: true });
-      if (!addresses.length) {
-        return { ok: false, reason: 'Domain tidak dapat ditemukan.' };
-      }
-      for (const entry of addresses) {
-        if (isPrivateOrLocalIp(entry.address)) {
-          return { ok: false, reason: 'Domain mengarah ke alamat IP privat atau lokal.' };
+    if (!net.isIP(host)) {
+      try {
+        const records = await dns.lookup(host, { all: true, verbatim: true });
+        if (!records.length || records.some((r) => isPrivateIp(r.address))) {
+          return { ok: false, reason: 'Alamat IP tujuan berada di jaringan privat/lokal.' };
         }
+      } catch {
+        return { ok: false, reason: 'Domain tidak dapat dijangkau.' };
       }
-      return { ok: true, url: parsed };
-    } catch {
-      return { ok: false, reason: 'Gagal menyelesaikan alamat domain.' };
     }
-  }
 
-  function inspectFrameHeaders(headers: Headers, requestOrigin: string): EmbedCheckResult {
-    const xfo = (headers.get('x-frame-options') || '').trim();
-    if (xfo) {
-      const upper = xfo.toUpperCase();
-      if (upper.includes('DENY')) {
-        return { embeddable: false, reason: 'Situs memblokir tampilan bingkai (X-Frame-Options: DENY).' };
+    return { ok: true, url: parsed };
+  };
+
+  const evaluateFrameHeaders = (
+    headers: Headers,
+    requestOriginHost: string
+  ): { embeddable: boolean; reason: string } => {
+    const xfoRaw = (headers.get('x-frame-options') || '').trim().toUpperCase();
+    if (xfoRaw) {
+      if (xfoRaw.includes('DENY')) {
+        return { embeddable: false, reason: 'X-Frame-Options: DENY' };
       }
-      if (upper.includes('SAMEORIGIN')) {
-        return { embeddable: false, reason: 'Situs hanya mengizinkan tampilan dari domainnya sendiri (SAMEORIGIN).' };
+      if (xfoRaw.includes('SAMEORIGIN')) {
+        return { embeddable: false, reason: 'X-Frame-Options: SAMEORIGIN' };
       }
-      if (upper.includes('ALLOW-FROM')) {
-        if (!requestOrigin || !upper.includes(requestOrigin.toUpperCase())) {
-          return { embeddable: false, reason: 'Situs membatasi domain yang diizinkan menampilkan bingkai.' };
+      if (xfoRaw.startsWith('ALLOW-FROM')) {
+        const allowedPart = xfoRaw.replace(/^ALLOW-FROM\s+/i, '').trim().toLowerCase();
+        if (!requestOriginHost || !allowedPart.includes(requestOriginHost.toLowerCase())) {
+          return { embeddable: false, reason: 'X-Frame-Options: ALLOW-FROM' };
         }
       }
     }
 
-    const csp = headers.get('content-security-policy') || '';
-    if (csp) {
-      const directives = csp.split(';');
-      for (const rawDir of directives) {
-        const dir = rawDir.trim();
-        if (/^frame-ancestors\b/i.test(dir)) {
-          const sources = dir
-            .replace(/^frame-ancestors\s*/i, '')
-            .trim()
-            .split(/\s+/)
-            .filter(Boolean);
-          const lowerSources = sources.map((s) => s.toLowerCase());
-          if (lowerSources.includes('*')) {
-            continue;
-          }
-          if (lowerSources.includes("'none'")) {
-            return { embeddable: false, reason: "Situs memblokir tampilan bingkai (CSP frame-ancestors 'none')." };
-          }
-          const reqHost = (() => {
-            try {
-              return new URL(requestOrigin).origin.toLowerCase();
-            } catch {
-              return '';
+    const cspRaw = headers.get('content-security-policy') || '';
+    if (cspRaw) {
+      const directives = cspRaw
+        .split(';')
+        .map((d) => d.trim())
+        .filter(Boolean);
+      const frameAncestorsDirective = directives.find((d) =>
+        /^frame-ancestors\b/i.test(d)
+      );
+      if (frameAncestorsDirective) {
+        const value = frameAncestorsDirective
+          .replace(/^frame-ancestors\s*/i, '')
+          .trim()
+          .toLowerCase();
+        if (value === "'none'" || value.split(/\s+/).includes("'none'")) {
+          return { embeddable: false, reason: "CSP frame-ancestors 'none'" };
+        }
+        const tokens = value.split(/\s+/).filter(Boolean);
+        const allowsAny = tokens.includes('*');
+        const allowsOrigin =
+          requestOriginHost &&
+          tokens.some((t) => {
+            const clean = t.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+            if (clean === requestOriginHost.toLowerCase()) return true;
+            if (clean.startsWith('*.')) {
+              return requestOriginHost.toLowerCase().endsWith(clean.slice(1));
             }
-          })();
-          const allowed = reqHost && lowerSources.some((src) => src === reqHost);
-          if (!allowed) {
-            return { embeddable: false, reason: 'Situs membatasi embedding melalui kebijakan keamanan CSP.' };
-          }
+            return false;
+          });
+        if (!allowsAny && !allowsOrigin) {
+          return { embeddable: false, reason: 'CSP frame-ancestors membatasi embed' };
         }
       }
     }
 
-    return { embeddable: true, reason: 'Situs mengizinkan tampilan di dalam viewer aplikasi.' };
-  }
+    return { embeddable: true, reason: 'Header mengizinkan tampilan iframe.' };
+  };
 
-  async function probeEmbedHeaders(
-    startUrl: string,
-    requestOrigin: string
-  ): Promise<EmbedCheckResult> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), EMBED_CHECK_TIMEOUT_MS);
-    const ua = 'Mozilla/5.0 (compatible; SiAbonMegilanEmbedCheck/1.0)';
+  const fetchHeadersSafely = async (
+    initialUrl: string
+  ): Promise<{ ok: true; response: Response } | { ok: false; reason: string }> => {
+    const deadline = Date.now() + EMBED_CHECK_TIMEOUT_MS;
+    let currentUrl = initialUrl;
 
-    try {
-      let currentUrl = startUrl;
-      for (let hop = 0; hop < 4; hop++) {
-        const validation = await validateExternalTargetUrl(currentUrl);
-        if (validation.ok === false) {
-          return { embeddable: false, reason: (validation as { ok: false; reason: string }).reason, checkedUrl: currentUrl };
-        }
+    for (let hop = 0; hop <= 3; hop++) {
+      const validation = await validateExternalTargetUrl(currentUrl);
+      if (!('url' in validation)) {
+        return { ok: false, reason: validation.reason };
+      }
 
-        if (isKnownOfficialEmbedUrl(validation.url)) {
-          return {
-            embeddable: true,
-            reason: 'Tautan menggunakan mode pratinjau/embed resmi.',
-            checkedUrl: validation.url.toString(),
-          };
-        }
-
-        let response: Response | null = null;
+      const remaining = Math.max(400, deadline - Date.now());
+      const doRequest = async (method: 'HEAD' | 'GET') => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), remaining);
         try {
-          response = await fetch(validation.url.toString(), {
-            method: 'HEAD',
+          const res = await fetch(validation.url.toString(), {
+            method,
             redirect: 'manual',
             signal: controller.signal,
-            headers: { 'User-Agent': ua },
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; PlaybookEmbedChecker/1.0)',
+              Accept: 'text/html,application/xhtml+xml,application/pdf,*/*;q=0.8',
+            },
           });
-        } catch (err: any) {
-          if (err?.name === 'AbortError') throw err;
-          response = null;
-        }
-
-        if (!response || [400, 403, 405, 501].includes(response.status)) {
-          try {
-            response = await fetch(validation.url.toString(), {
-              method: 'GET',
-              redirect: 'manual',
-              signal: controller.signal,
-              headers: { 'User-Agent': ua, Range: 'bytes=0-0' },
-            });
-            response.body?.cancel().catch(() => {});
-          } catch (err: any) {
-            if (err?.name === 'AbortError') throw err;
-            return {
-              embeddable: false,
-              reason: 'Tidak dapat menghubungi situs tujuan untuk verifikasi embedding.',
-              checkedUrl: validation.url.toString(),
-            };
+          if (method === 'GET' && res.body) {
+            // Headers received; cancel body immediately so the check stays lightweight
+            res.body.cancel().catch(() => {});
           }
+          return res;
+        } finally {
+          clearTimeout(timer);
         }
+      };
 
-        if (response.status >= 300 && response.status < 400) {
-          const location = response.headers.get('location');
-          if (!location) break;
+      let res: Response;
+      try {
+        res = await doRequest('HEAD');
+        if (res.status === 405 || res.status === 403 || res.status === 501 || res.status === 400) {
+          res = await doRequest('GET');
+        }
+      } catch {
+        try {
+          res = await doRequest('GET');
+        } catch (err: any) {
+          const isTimeout = err?.name === 'AbortError';
+          return {
+            ok: false,
+            reason: isTimeout ? 'Waktu pemeriksaan habis.' : 'Situs tidak merespons.',
+          };
+        }
+      }
+
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const location = res.headers.get('location');
+        if (!location) {
+          return { ok: true, response: res };
+        }
+        try {
           currentUrl = new URL(location, validation.url).toString();
-          continue;
+        } catch {
+          return { ok: false, reason: 'Redirect URL tidak valid.' };
         }
-
-        const verdict = inspectFrameHeaders(response.headers, requestOrigin);
-        return {
-          ...verdict,
-          checkedUrl: validation.url.toString(),
-          status: response.status,
-        };
+        continue;
       }
 
-      return {
-        embeddable: false,
-        reason: 'Terlalu banyak pengalihan (redirect) saat memeriksa situs.',
-        checkedUrl: currentUrl,
-      };
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        return {
-          embeddable: false,
-          reason: 'Waktu verifikasi situs habis (timeout).',
-          checkedUrl: startUrl,
-        };
-      }
-      return {
-        embeddable: false,
-        reason: 'Tidak dapat memverifikasi izin tampilan situs.',
-        checkedUrl: startUrl,
-      };
-    } finally {
-      clearTimeout(timer);
+      return { ok: true, response: res };
     }
-  }
+
+    return { ok: false, reason: 'Terlalu banyak pengalihan (redirect).' };
+  };
 
   app.get('/api/playbooks/check-embed', async (req, res) => {
-    const rawUrl = String(req.query?.url || '').trim();
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     if (!rawUrl || !isValidHttpUrl(rawUrl)) {
-      return res.status(400).json({ embeddable: false, reason: 'Parameter url tidak valid.' });
+      return res.status(400).json({
+        embeddable: false,
+        reason: 'URL harus diawali http:// atau https://.',
+      });
     }
 
-    const requestOrigin = `${req.protocol}://${req.get('host') || ''}`;
-    const cacheKey = `${rawUrl}|${requestOrigin}`;
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .split(':')[0];
+
+    const cacheKey = `${requestHost}|${rawUrl}`;
     const cached = embedCheckCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
-      return res.json(cached.result);
+      return res.json({ embeddable: cached.embeddable, reason: cached.reason });
     }
 
-    const result = await probeEmbedHeaders(rawUrl, requestOrigin);
-    setEmbedCache(cacheKey, result);
-    return res.json(result);
+    const saveCache = (result: { embeddable: boolean; reason: string }) => {
+      if (embedCheckCache.size >= EMBED_CHECK_CACHE_MAX) {
+        const oldestKey = embedCheckCache.keys().next().value;
+        if (oldestKey) embedCheckCache.delete(oldestKey);
+      }
+      embedCheckCache.set(cacheKey, {
+        ...result,
+        expiresAt: Date.now() + EMBED_CHECK_CACHE_TTL_MS,
+      });
+    };
+
+    try {
+      const fetchOutcome = await fetchHeadersSafely(rawUrl);
+      if (!('response' in fetchOutcome)) {
+        const isSsrfBlock = /lokal|privat|protokol|valid/i.test(fetchOutcome.reason);
+        const result = { embeddable: false, reason: fetchOutcome.reason };
+        if (!isSsrfBlock) saveCache(result);
+        return res.status(isSsrfBlock ? 400 : 200).json(result);
+      }
+
+      const result = evaluateFrameHeaders(fetchOutcome.response.headers, requestHost);
+      saveCache(result);
+      return res.json(result);
+    } catch {
+      return res.json({ embeddable: false, reason: 'Tidak dapat memverifikasi header situs.' });
+    }
   });
 
-  // User view: only active items, ordered by sort_order / created_at
   app.get('/api/playbooks', (_req, res) => {
     try {
-      const items = getActivePlaybooks();
+      const items = getActivePlaybooks().map(({ sync_status: _sync, ...rest }) => rest);
       return res.json(items);
     } catch (error) {
       console.error('Error fetching active playbooks from SQLite:', error);
-      return res.status(500).json([]);
+      return res.status(500).json({ success: false, message: 'Gagal memuat daftar Playbook.' });
     }
   });
 
-  // Admin view: all items (active and inactive)
   app.get('/api/admin/playbooks', (_req, res) => {
     try {
       const items = getAllPlaybooks();
       return res.json(items);
     } catch (error) {
       console.error('Error fetching all playbooks from SQLite:', error);
-      return res.status(500).json([]);
+      return res.status(500).json({ success: false, message: 'Gagal memuat data Playbook.' });
     }
   });
 
   app.post('/api/admin/playbooks', (req, res) => {
-    const title = String(req.body?.title || '').trim();
-    const url = String(req.body?.url || '').trim();
-    const logoUrl = String(req.body?.logo_url || '').trim();
-    const rawActive = req.body?.is_active;
-    const isActive = rawActive === undefined ? 1 : rawActive === false || rawActive === 0 || rawActive === '0' ? 0 : 1;
-    const sortOrder = Number.isFinite(Number(req.body?.sort_order)) ? Number(req.body.sort_order) : 0;
-    const openMode = normalizePlaybookOpenMode(req.body?.open_mode);
+    const body = req.body || {};
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const url = typeof body.url === 'string' ? body.url.trim() : '';
+    const logoUrl = typeof body.logo_url === 'string' ? body.logo_url.trim() : '';
+    const openMode =
+      typeof body.open_mode === 'string' && body.open_mode.trim().toLowerCase() === 'external'
+        ? 'external'
+        : 'viewer';
+    const sortOrderRaw = Number(body.sort_order ?? 0);
+    const sortOrder = Number.isFinite(sortOrderRaw) ? Math.max(-9999, Math.min(9999, Math.trunc(sortOrderRaw))) : 0;
+    const isActive = body.is_active === false || body.is_active === 0 || body.is_active === '0' ? 0 : 1;
 
     if (!title) {
-      return res.status(400).json({ success: false, message: 'Judul Link wajib diisi.' });
+      return res.status(400).json({ success: false, message: 'Judul link wajib diisi.' });
     }
-    if (!isValidHttpUrl(url)) {
+    if (title.length > 120) {
+      return res.status(400).json({ success: false, message: 'Judul link maksimal 120 karakter.' });
+    }
+    if (!url || !isValidHttpUrl(url)) {
       return res.status(400).json({
         success: false,
-        message: 'Alamat Link harus berupa URL valid yang diawali http:// atau https://.',
+        message: 'Alamat link harus berupa URL valid yang diawali http:// atau https://.',
       });
     }
     if (!isValidLogoUrl(logoUrl)) {
       return res.status(400).json({
         success: false,
-        message: 'Logo harus berupa URL gambar valid (http/https), path lokal, atau file gambar.',
+        message: 'Format URL/gambar logo tidak valid.',
       });
     }
 
     try {
-      const id = req.body?.id ? String(req.body.id).trim() : crypto.randomUUID();
+      const id =
+        typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `pb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const created = createPlaybook({
         id,
         title,
         url,
         logo_url: logoUrl,
+        open_mode: openMode,
         is_active: isActive,
         sort_order: sortOrder,
-        open_mode: openMode,
       });
       triggerBackgroundSync();
-      return res.status(201).json({ success: true, data: created, message: 'Playbook berhasil ditambahkan.' });
+      return res.status(201).json({ success: true, data: created });
     } catch (error) {
       console.error('Error creating playbook in SQLite:', error);
-      return res.status(500).json({ success: false, message: 'Gagal menambahkan Playbook.' });
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan link Playbook.' });
     }
   });
 
   app.put('/api/admin/playbooks/:id', (req, res) => {
-    const { id } = req.params;
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'ID Playbook tidak valid.' });
+    }
     const existing = getPlaybookById(id);
     if (!existing) {
-      return res.status(404).json({ success: false, message: 'Item Playbook tidak ditemukan.' });
+      return res.status(404).json({ success: false, message: 'Link Playbook tidak ditemukan.' });
     }
 
-    const patch: {
+    const body = req.body || {};
+    const updates: {
       title?: string;
       url?: string;
       logo_url?: string;
+      open_mode?: 'viewer' | 'external';
       is_active?: number;
       sort_order?: number;
-      open_mode?: 'viewer' | 'external';
     } = {};
 
-    if (req.body?.title !== undefined) {
-      const title = String(req.body.title).trim();
+    if (body.title !== undefined) {
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
       if (!title) {
-        return res.status(400).json({ success: false, message: 'Judul Link tidak boleh kosong.' });
+        return res.status(400).json({ success: false, message: 'Judul link wajib diisi.' });
       }
-      patch.title = title;
+      if (title.length > 120) {
+        return res.status(400).json({ success: false, message: 'Judul link maksimal 120 karakter.' });
+      }
+      updates.title = title;
     }
 
-    if (req.body?.url !== undefined) {
-      const url = String(req.body.url).trim();
-      if (!isValidHttpUrl(url)) {
+    if (body.url !== undefined) {
+      const url = typeof body.url === 'string' ? body.url.trim() : '';
+      if (!url || !isValidHttpUrl(url)) {
         return res.status(400).json({
           success: false,
-          message: 'Alamat Link harus berupa URL valid yang diawali http:// atau https://.',
+          message: 'Alamat link harus berupa URL valid yang diawali http:// atau https://.',
         });
       }
-      patch.url = url;
+      updates.url = url;
     }
 
-    if (req.body?.logo_url !== undefined) {
-      const logoUrl = String(req.body.logo_url).trim();
+    if (body.logo_url !== undefined) {
+      const logoUrl = typeof body.logo_url === 'string' ? body.logo_url.trim() : '';
       if (!isValidLogoUrl(logoUrl)) {
         return res.status(400).json({
           success: false,
-          message: 'Logo harus berupa URL gambar valid (http/https), path lokal, atau file gambar.',
+          message: 'Format URL/gambar logo tidak valid.',
         });
       }
-      patch.logo_url = logoUrl;
+      updates.logo_url = logoUrl;
     }
 
-    if (req.body?.is_active !== undefined) {
-      patch.is_active =
-        req.body.is_active === false || req.body.is_active === 0 || req.body.is_active === '0' ? 0 : 1;
+    if (body.open_mode !== undefined) {
+      updates.open_mode =
+        typeof body.open_mode === 'string' && body.open_mode.trim().toLowerCase() === 'external'
+          ? 'external'
+          : 'viewer';
     }
 
-    if (req.body?.sort_order !== undefined && Number.isFinite(Number(req.body.sort_order))) {
-      patch.sort_order = Number(req.body.sort_order);
+    if (body.sort_order !== undefined) {
+      const sortOrderRaw = Number(body.sort_order);
+      if (!Number.isFinite(sortOrderRaw)) {
+        return res.status(400).json({ success: false, message: 'Urutan tampil harus berupa angka.' });
+      }
+      updates.sort_order = Math.max(-9999, Math.min(9999, Math.trunc(sortOrderRaw)));
     }
 
-    if (req.body?.open_mode !== undefined) {
-      patch.open_mode = normalizePlaybookOpenMode(req.body.open_mode);
+    if (body.is_active !== undefined) {
+      updates.is_active =
+        body.is_active === false || body.is_active === 0 || body.is_active === '0' ? 0 : 1;
     }
 
     try {
-      const updated = updatePlaybook(id, patch);
+      const updated = updatePlaybook(id, updates);
       triggerBackgroundSync();
-      return res.json({ success: true, data: updated, message: 'Playbook berhasil diperbarui.' });
+      return res.json({ success: true, data: updated });
     } catch (error) {
       console.error('Error updating playbook in SQLite:', error);
-      return res.status(500).json({ success: false, message: 'Gagal memperbarui Playbook.' });
+      return res.status(500).json({ success: false, message: 'Gagal memperbarui link Playbook.' });
     }
   });
 
   app.patch('/api/admin/playbooks/:id/toggle', (req, res) => {
-    const { id } = req.params;
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'ID Playbook tidak valid.' });
+    }
+
     try {
-      const updated = togglePlaybook(id);
-      if (!updated) {
-        return res.status(404).json({ success: false, message: 'Item Playbook tidak ditemukan.' });
+      const toggled = togglePlaybook(id);
+      if (!toggled) {
+        return res.status(404).json({ success: false, message: 'Link Playbook tidak ditemukan.' });
       }
       triggerBackgroundSync();
-      return res.json({
-        success: true,
-        data: updated,
-        message: updated.is_active === 1 ? 'Playbook diaktifkan.' : 'Playbook dinonaktifkan.',
-      });
+      return res.json({ success: true, data: toggled });
     } catch (error) {
       console.error('Error toggling playbook in SQLite:', error);
       return res.status(500).json({ success: false, message: 'Gagal mengubah status Playbook.' });
@@ -2394,17 +2168,21 @@ async function startServer() {
   });
 
   app.delete('/api/admin/playbooks/:id', (req, res) => {
-    const { id } = req.params;
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'ID Playbook tidak valid.' });
+    }
+
     try {
       const deleted = deletePlaybook(id, true);
       if (!deleted) {
-        return res.status(404).json({ success: false, message: 'Item Playbook tidak ditemukan.' });
+        return res.status(404).json({ success: false, message: 'Link Playbook tidak ditemukan.' });
       }
       triggerBackgroundSync();
-      return res.json({ success: true, message: 'Playbook berhasil dihapus.' });
+      return res.json({ success: true, message: 'Link Playbook berhasil dihapus.' });
     } catch (error) {
       console.error('Error deleting playbook from SQLite:', error);
-      return res.status(500).json({ success: false, message: 'Gagal menghapus Playbook.' });
+      return res.status(500).json({ success: false, message: 'Gagal menghapus link Playbook.' });
     }
   });
 

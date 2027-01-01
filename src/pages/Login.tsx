@@ -28,7 +28,6 @@ export default function Login() {
   const [regDesa, setRegDesa] = useState('');
   const [regOffice2, setRegOffice2] = useState('');
   const [regOffice3, setRegOffice3] = useState('');
-  const [regExtraOffices, setRegExtraOffices] = useState<string[]>([]);
 
   // Forgot password state
   const [forgotEmail, setForgotEmail] = useState('');
@@ -183,15 +182,6 @@ export default function Login() {
     setLoading(true);
 
     try {
-      const cleanOffice2 = regOffice2 === 'none' ? '' : regOffice2;
-      const cleanOffice3 = regOffice3 === 'none' ? '' : regOffice3;
-      const cleanExtras = regExtraOffices.map((o) => (o === 'none' ? '' : o));
-      const extraPayload: Record<string, string> = {};
-      cleanExtras.forEach((val, idx) => {
-        extraPayload[`office${idx + 4}`] = val;
-      });
-      const officesArray = [regDesa, cleanOffice2, cleanOffice3, ...cleanExtras];
-
       const response = await fetch('/api/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -204,11 +194,8 @@ export default function Login() {
           cluster: regCluster,
           unit: regUnit,
           desa: regDesa,
-          office: regDesa,
-          office2: cleanOffice2,
-          office3: cleanOffice3,
-          ...extraPayload,
-          offices: officesArray
+          office2: regOffice2 === 'none' ? '' : regOffice2,
+          office3: regOffice3 === 'none' ? '' : regOffice3
         }),
       });
 
@@ -226,7 +213,6 @@ export default function Login() {
         setRegDesa('');
         setRegOffice2('');
         setRegOffice3('');
-        setRegExtraOffices([]);
         setView('login');
       } else {
         toast.error(data.message || 'Pendaftaran gagal');
@@ -654,45 +640,6 @@ export default function Login() {
                 </SelectContent>
               </Select>
             </div>
-
-            {regExtraOffices.map((extraVal, idx) => (
-              <div key={`reg-extra-${idx}`} className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <Label htmlFor={`regOffice${idx + 4}`}>Lokasi Kantor {idx + 4} (Opsional)</Label>
-                  <button
-                    type="button"
-                    onClick={() => setRegExtraOffices((prev) => prev.filter((_, i) => i !== idx))}
-                    className="text-xs text-red-500 hover:underline"
-                  >
-                    Hapus
-                  </button>
-                </div>
-                <Select
-                  value={extraVal}
-                  onValueChange={(val) =>
-                    setRegExtraOffices((prev) => prev.map((item, i) => (i === idx ? val : item)))
-                  }
-                >
-                  <SelectTrigger id={`regOffice${idx + 4}`}>
-                    <SelectValue placeholder={`Pilih Lokasi Kantor ${idx + 4}`} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">Tidak Ada</SelectItem>
-                    {locations.map((loc) => (
-                      <SelectItem key={`loc${idx + 4}-${loc.id}`} value={loc.desa}>{loc.desa}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            ))}
-
-            <button
-              type="button"
-              onClick={() => setRegExtraOffices((prev) => [...prev, ''])}
-              className="text-xs font-medium text-emerald-600 hover:text-emerald-700 dark:text-emerald-400"
-            >
-              + Tambah Lokasi Kantor Lainnya
-            </button>
 
             <div className="space-y-2">
               <Label htmlFor="regPassword">Kata Sandi</Label>

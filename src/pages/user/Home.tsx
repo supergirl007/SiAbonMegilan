@@ -52,7 +52,6 @@ const resolveActiveShifts = (shifts: any[], user?: any, employees: any[] = []) =
 export default function UserHome() {
   const navigate = useNavigate();
   const webcamRef = useRef<Webcam>(null);
-  const locationRequestIdRef = useRef(0);
   const [location, setLocation] = useState<{ lat: number; lng: number; accuracy: number } | null>(null);
   const [locations, setLocations] = useState<{ id: string; desa: string; kecamatan: string; kabupaten: string; coordinates: string; radius: number }[]>([]);
   const [isLocating, setIsLocating] = useState(true);
@@ -63,7 +62,7 @@ export default function UserHome() {
   const [isWithinRange, setIsWithinRange] = useState(false);
   const [address, setAddress] = useState<string>('');
 
-  const [user, setUser] = useState<{name: string, nip: string, office: string, office2?: string, office3?: string, offices?: string[], unit?: string, [key: string]: any} | null>(null);
+  const [user, setUser] = useState<{name: string, nip: string, office: string, office2?: string, office3?: string, unit?: string} | null>(null);
   const [settings, setSettings] = useState<any>(null);
   const [hasCheckedIn, setHasCheckedIn] = useState(false);
   const [hasCheckedOut, setHasCheckedOut] = useState(false);
@@ -312,26 +311,18 @@ export default function UserHome() {
               const nextOffice = matchedEmp.office || storedUser.office || '';
               const nextOffice2 = matchedEmp.office2 || storedUser.office2 || '';
               const nextOffice3 = matchedEmp.office3 || storedUser.office3 || '';
-              const nextOffices: string[] = Array.isArray(matchedEmp.offices) && matchedEmp.offices.length > 0
-                ? matchedEmp.offices
-                : [nextOffice, nextOffice2, nextOffice3].filter(Boolean);
               const nextUnit = matchedEmp.unit || storedUser.unit || '';
-              const prevOfficesKey = JSON.stringify(storedUser.offices || []);
-              const nextOfficesKey = JSON.stringify(nextOffices);
               if (
                 nextOffice !== (storedUser.office || '') ||
                 nextOffice2 !== (storedUser.office2 || '') ||
                 nextOffice3 !== (storedUser.office3 || '') ||
-                nextOfficesKey !== prevOfficesKey ||
                 nextUnit !== (storedUser.unit || '')
               ) {
                 const mergedUser = {
                   ...storedUser,
-                  ...matchedEmp,
                   office: nextOffice,
                   office2: nextOffice2,
                   office3: nextOffice3,
-                  offices: nextOffices,
                   unit: nextUnit,
                 };
                 setUser(mergedUser);
@@ -848,111 +839,139 @@ export default function UserHome() {
     return () => intervals.forEach(i => clearInterval(i));
   }, [hasCheckedIn, hasCheckedOut, shiftEndTime, shifts, checkInTime, settings, user, employees, isTambahJaga, selectedFriendNip, replacingFriendNip, holidays]);
 
-  const fetchLocation = async () => {
-    const requestId = ++locationRequestIdRef.current;
-
+  const fetchLocation = () => {
     setIsLocating(true);
     setCanRefresh(false);
     setError(null);
     setAddress('');
     setLocation(null);
-
+    
     // Enable refresh button after 5 seconds if still locating
     const uiTimer = setTimeout(() => {
-      if (locationRequestIdRef.current === requestId) {
-        setCanRefresh(true);
-      }
+      setCanRefresh(true);
     }, 5000);
 
-    try {
-      const position = await new Promise<GeolocationPosition>((resolve, reject) => {
-        if (!navigator.geolocation) {
-          reject(new Error('Geolocation tidak didukung oleh browser ini.'));
-          return;
-        }
-        navigator.geolocation.getCurrentPosition(resolve, reject, {
-          enableHighAccuracy: true,
-          timeout: 10000,
-          maximumAge: 0,
-        });
-      });
+    if (!navigator.geolocation) {
+      clearTimeout(uiTimer);
+      setError('Geolocation tidak didukung oleh browser ini.');
+      setIsLocating(false);
+      setCanRefresh(true);
+      return;
+    }
 
-      if (locationRequestIdRef.current !== requestId) return;
+    let watchId: number | null = null;
+    let fallbackTimeout: NodeJS.Timeout;
+    let bestPos: GeolocationPosition | null = null;
+    let hasProcessed = false;
+
+    const processPosition = async (position: GeolocationPosition) => {
+      if (hasProcessed) return;
+      hasProcessed = true;
+      
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      clearTimeout(fallbackTimeout);
       clearTimeout(uiTimer);
 
       const userLat = position.coords.latitude;
       const userLng = position.coords.longitude;
       const accuracy = position.coords.accuracy;
-
+      
+      console.log(`Detected Location: Lat ${userLat}, Lng ${userLng}, Accuracy ${accuracy}m`);
+      
       setLocation({ lat: userLat, lng: userLng, accuracy });
-
-      // Simple reverse geocoding matching original format (e.g., "Dibee, Lamongan, Jawa Timur, Indonesia")
+      
       let detectedAddress = `${userLat.toFixed(5)}, ${userLng.toFixed(5)}`;
-      const googleMapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY;
-      let resolved = false;
+      let fullAddressLower = '';
 
-      if (googleMapsApiKey) {
-        try {
-          const res = await fetch(
-            `https://maps.googleapis.com/maps/api/geocode/json?latlng=${userLat},${userLng}&language=id&key=${googleMapsApiKey}`
-          );
-          if (res.ok) {
-            const data = await res.json();
-            if (data.results && data.results.length > 0 && data.results[0].formatted_address) {
-              detectedAddress = data.results[0].formatted_address;
-              resolved = true;
-            }
-          }
-        } catch (err) {
-          console.warn('Google Maps Geocoding failed, falling back to Nominatim:', err);
-        }
-      }
+      try {
+        const googleMapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY;
+        let googleMapsSuccess = false;
 
-      if (!resolved) {
-        try {
-          const res = await fetch(
-            `https://nominatim.openstreetmap.org/reverse?format=json&lat=${userLat}&lon=${userLng}&accept-language=id`
-          );
-          if (res.ok) {
-            const data = await res.json();
-            const addr = data?.address;
-            if (addr) {
-              const parts = [
-                addr.village || addr.town || addr.suburb || addr.hamlet,
-                addr.county || addr.city || addr.regency,
-                addr.state,
-                addr.country,
-              ]
-                .map((p: string | undefined) => (p ? String(p).replace(/\bDibe\b/g, 'Dibee').trim() : ''))
-                .filter(Boolean);
-              if (parts.length > 0) {
-                detectedAddress = parts.join(', ');
-              } else if (data?.display_name) {
-                detectedAddress = String(data.display_name).replace(/\bDibe\b/g, 'Dibee').trim();
+        if (googleMapsApiKey) {
+          try {
+            const response = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${userLat},${userLng}&key=${googleMapsApiKey}`);
+            const data = await response.json();
+            if (data.results && data.results.length > 0) {
+              const result = data.results[0];
+              fullAddressLower = result.formatted_address.toLowerCase();
+              
+              if (data.plus_code && data.plus_code.compound_code) {
+                detectedAddress = data.plus_code.compound_code;
+              } else {
+                const components = result.address_components;
+                const getComponent = (type: string) => components.find((c: any) => c.types.includes(type))?.long_name;
+                
+                const village = getComponent('administrative_area_level_4') || getComponent('locality') || getComponent('sublocality');
+                const district = getComponent('administrative_area_level_3');
+                const regency = getComponent('administrative_area_level_2');
+                const state = getComponent('administrative_area_level_1');
+                const postal = getComponent('postal_code');
+                const country = getComponent('country');
+
+                const parts = [];
+                if (village) parts.push(village);
+                if (district) parts.push(district.toLowerCase().startsWith('kec') ? district : `Kec. ${district}`);
+                if (regency) parts.push(regency);
+                if (state) parts.push(state);
+                if (postal) parts.push(postal);
+                if (country) parts.push(country);
+                
+                detectedAddress = parts.length > 0 ? parts.join(', ') : result.formatted_address;
               }
-            } else if (data?.display_name) {
-              detectedAddress = String(data.display_name).replace(/\bDibe\b/g, 'Dibee').trim();
+              googleMapsSuccess = true;
+            } else {
+              console.warn("Google Maps Geocoding failed, falling back to Nominatim", data);
             }
+          } catch (gmapErr) {
+            console.warn("Google Maps Geocoding error, falling back to Nominatim", gmapErr);
           }
-        } catch (err) {
-          console.warn('Nominatim reverse geocoding failed:', err);
         }
-      }
+        
+        if (!googleMapsSuccess) {
+          const response = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${userLat}&lon=${userLng}&zoom=14&addressdetails=1`);
+          if (!response.ok) throw new Error("Nominatim request failed");
+          const data = await response.json();
+          
+          if (data && data.address) {
+            const parts = [];
+            
+            // At zoom=14, we usually get village, county, state, country.
+            // Dibe / Dibee handling - occasionally OSM has spelling differences.
+            const village = data.address.village || data.address.town || data.address.city || data.address.municipality || data.address.hamlet || data.address.suburb;
+            const district = data.address.district || data.address.city_district; // might not be present at zoom 14, but just in case
+            const regency = data.address.county || data.address.region;
+            const state = data.address.state;
+            const postcode = data.address.postcode;
+            const country = data.address.country;
 
-      if (locationRequestIdRef.current !== requestId) return;
+            if (village) parts.push(village);
+            if (district) parts.push(district.toLowerCase().startsWith('kec') ? district : `Kec. ${district}`);
+            if (regency) parts.push(regency);
+            if (state) parts.push(state);
+            if (postcode) parts.push(postcode);
+            if (country) parts.push(country);
+            
+            if (parts.length > 0) {
+              detectedAddress = parts.join(', ');
+            } else {
+              detectedAddress = data.display_name || detectedAddress;
+            }
+            detectedAddress = detectedAddress.replace(/\bDibe\b/g, 'Dibee');
+            fullAddressLower = detectedAddress.toLowerCase();
+          } else if (data && data.display_name) {
+            detectedAddress = data.display_name;
+            fullAddressLower = data.display_name.toLowerCase();
+          }
+        }
+      } catch (err) {
+        console.error('Geocoding error:', err);
+      }
+      
       setAddress(detectedAddress);
       
-      const assignedOffices: string[] = Array.isArray(user?.offices) && user.offices.length > 0
-        ? user.offices.map((o) => String(o || '').toLowerCase()).filter(Boolean)
-        : Object.keys(user || {})
-            .filter((k) => /^office\d*$/i.test(k))
-            .sort((a, b) => {
-              const na = a.toLowerCase() === 'office' ? 1 : parseInt(a.replace(/\D/g, ''), 10) || 99;
-              const nb = b.toLowerCase() === 'office' ? 1 : parseInt(b.replace(/\D/g, ''), 10) || 99;
-              return na - nb;
-            })
-            .map((k) => String(user?.[k] || '').toLowerCase())
-            .filter(Boolean);
+      const officeAddress = user?.office?.toLowerCase() || '';
+      const officeAddress2 = user?.office2?.toLowerCase() || '';
+      const officeAddress3 = user?.office3?.toLowerCase() || '';
       const locationNameLower = detectedAddress.toLowerCase();
       
       let withinRange = false;
@@ -980,7 +999,11 @@ export default function UserHome() {
         return false;
       };
 
-      if (assignedOffices.some((off) => isNameMatch(off, locationNameLower))) {
+      if (
+        isNameMatch(officeAddress, locationNameLower) ||
+        isNameMatch(officeAddress2, locationNameLower) ||
+        isNameMatch(officeAddress3, locationNameLower)
+      ) {
         withinRange = true;
       }
 
@@ -990,9 +1013,12 @@ export default function UserHome() {
         withinRange = locations.some(loc => {
           if (!loc.coordinates) return false;
           
-          // Cek semua lokasi yang namanya sesuai dengan salah satu kantor user (office, office2, office3, ...)
+          // Hanya cek lokasi yang namanya sesuai dengan office, office2, atau office3 user
           const locNameLower = (loc.desa || loc.name || '').toLowerCase();
-          const isUserLocation = assignedOffices.some((off) => isNameMatch(off, locNameLower));
+          const isUserLocation =
+            isNameMatch(officeAddress, locNameLower) ||
+            isNameMatch(officeAddress2, locNameLower) ||
+            isNameMatch(officeAddress3, locNameLower);
           
           if (!isUserLocation) return false;
 
@@ -1026,21 +1052,62 @@ export default function UserHome() {
 
       setIsWithinRange(withinRange);
       if (!withinRange) {
-      if (closestDistance !== Infinity) {
-        setError(`Berada di luar jangkauan radius (Jarak: ${Math.round(closestDistance)}m, Radius diizinkan: ${activeRadius}m). Akurasi GPS Anda: ±${Math.round(accuracy)}m.`);
-      } else {
-        setError('Lokasi kerja tidak ditemukan di sistem atau pengaturan koordinat tidak valid.');
-      }
+          if (closestDistance !== Infinity) {
+            setError(`Berada di luar jangkauan radius (Jarak: ${Math.round(closestDistance)}m, Radius diizinkan: ${activeRadius}m). Akurasi GPS Anda: ${Math.round(accuracy)}m.`);
+          } else {
+            setError('Lokasi kerja tidak ditemukan di sistem atau pengaturan koordinat tidak valid.');
+          }
       }
       setIsLocating(false);
       setCanRefresh(true);
-    } catch (err: any) {
-      if (locationRequestIdRef.current !== requestId) return;
-      clearTimeout(uiTimer);
-      setError(err?.message || 'Gagal mendapatkan lokasi. Pastikan GPS aktif dan izin diberikan.');
-      setIsLocating(false);
-      setCanRefresh(true);
-    }
+    };
+
+    const options = { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 };
+
+    watchId = navigator.geolocation.watchPosition(
+      (position) => {
+        if (!bestPos || position.coords.accuracy < bestPos.coords.accuracy) {
+          bestPos = position;
+        }
+        // If accuracy is good enough (< 100 meters), process immediately
+        if (position.coords.accuracy <= 100) {
+          processPosition(position);
+        }
+      },
+      (err) => {
+        if (!hasProcessed) {
+          // If we have a fallback position even with an error, use it instead of failing
+          if (bestPos) {
+            processPosition(bestPos);
+          } else {
+             hasProcessed = true;
+             if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+             clearTimeout(fallbackTimeout);
+             clearTimeout(uiTimer);
+             setError(`Gagal mendapatkan lokasi (${err.message}). Pastikan GPS aktif dan izin diberikan.`);
+             setIsLocating(false);
+             setCanRefresh(true);
+          }
+        }
+      },
+      options
+    );
+
+    // Fallback: after 10 seconds, if no high-accuracy location is found, use the best available
+    fallbackTimeout = setTimeout(() => {
+      if (!hasProcessed) {
+        if (bestPos) {
+          processPosition(bestPos);
+        } else {
+          hasProcessed = true;
+          if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+          clearTimeout(uiTimer);
+          setError('Waktu pencarian lokasi terlalu lama. Akurasi belum memadai atau GPS terganggu. Silahkan refresh dan pastikan GPS Anda kuat.');
+          setIsLocating(false);
+          setCanRefresh(true);
+        }
+      }
+    }, 12000);
   };
 
   useEffect(() => {
@@ -1570,12 +1637,9 @@ export default function UserHome() {
               <div className="text-slate-600 dark:text-slate-300 text-sm mt-2 space-y-1">
                 <p><strong>Nama:</strong> {replacingFriendNip ? (employees.find(e => e.nip === replacingFriendNip)?.name || user.name) + ' (Digantikan)' : user.name}</p>
                 <p><strong>NIP:</strong> {replacingFriendNip || user.nip}</p>
-                {(Array.isArray(user.offices) && user.offices.length > 0
-                  ? user.offices
-                  : [user.office, user.office2, user.office3].filter(Boolean)
-                ).map((off, idx) => (
-                  <p key={`user-office-${idx}`}><strong>Kantor {idx + 1}:</strong> {off}</p>
-                ))}
+                <p><strong>Kantor 1:</strong> {user.office}</p>
+                {user.office2 && <p><strong>Kantor 2:</strong> {user.office2}</p>}
+                {user.office3 && <p><strong>Kantor 3:</strong> {user.office3}</p>}
               </div>
             )}
           </CardHeader>
@@ -1742,8 +1806,8 @@ export default function UserHome() {
                     </Button>
                   </div>
                   {location && (
-                    <div className="pl-6 text-xs text-slate-500 dark:text-slate-400">
-                      Akurasi: {location.accuracy.toFixed(1)} meter | Status: {isLocating ? 'Mencari...' : 'Aktif'}
+                    <div className="pl-6 text-xs">
+                      Akurasi: {location.accuracy.toFixed(1)} meter | Status: Aktif
                     </div>
                   )}
                 </div>

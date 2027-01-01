@@ -1,223 +1,197 @@
-export type EmbedType =
-  | 'gdrive-folder'
-  | 'gdrive-file'
-  | 'google-docs'
+export type PlaybookEmbedType =
+  | 'drive_folder'
+  | 'drive_file'
+  | 'google_docs'
   | 'pdf'
   | 'youtube'
   | 'website';
 
 export interface EmbedConfig {
   embedUrl: string;
-  fallbackEmbedUrl?: string;
-  type: EmbedType;
+  type: PlaybookEmbedType;
   originalUrl: string;
   isLikelyBlocked: boolean;
-  folderId?: string;
+  host: string;
+  fallbackUrl?: string;
 }
 
-export interface EmbedOptions {
+export interface EmbedConfigOptions {
   folderView?: 'grid' | 'list';
-  pdfViewer?: boolean;
+  usePdfFallback?: boolean;
 }
 
-function upgradeToHttps(parsed: URL): string {
-  if (parsed.protocol === 'http:') {
-    const upgraded = new URL(parsed.toString());
-    upgraded.protocol = 'https:';
-    return upgraded.toString();
-  }
-  return parsed.toString();
-}
-
-export function isSafeHttpUrl(rawUrl: string): boolean {
+export function isSafeHttpUrl(raw: string): boolean {
   try {
-    const parsed = new URL((rawUrl || '').trim());
+    const parsed = new URL(raw);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
   }
 }
 
-export function getDisplayHost(rawUrl: string): string {
-  try {
-    return new URL((rawUrl || '').trim()).hostname.replace(/^www\./, '');
-  } catch {
-    return rawUrl || '';
+function isLikelyBlockedHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower.endsWith('.go.id') || lower.endsWith('.mil.id')) return true;
+  if (
+    lower === 'accounts.google.com' ||
+    lower === 'github.com' ||
+    lower === 'twitter.com' ||
+    lower === 'x.com' ||
+    lower === 'facebook.com' ||
+    lower === 'www.facebook.com' ||
+    lower === 'instagram.com' ||
+    lower === 'www.instagram.com' ||
+    lower === 'linkedin.com' ||
+    lower === 'www.linkedin.com'
+  ) {
+    return true;
   }
+  return false;
+}
+
+function extractYouTubeId(parsed: URL): string | null {
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+  if (host === 'youtu.be') {
+    const seg = parsed.pathname.split('/').filter(Boolean)[0];
+    return seg && /^[a-zA-Z0-9_-]{6,20}$/.test(seg) ? seg : null;
+  }
+  if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+    if (parsed.pathname === '/watch') {
+      const v = parsed.searchParams.get('v');
+      return v && /^[a-zA-Z0-9_-]{6,20}$/.test(v) ? v : null;
+    }
+    const pathMatch = parsed.pathname.match(/^\/(?:embed|shorts|live)\/([a-zA-Z0-9_-]{6,20})/);
+    if (pathMatch?.[1]) return pathMatch[1];
+  }
+  return null;
 }
 
 /**
- * Normalizes any Playbook link (Google Drive folder/file, Docs/Sheets/Slides,
- * PDF, YouTube, general websites, and .go.id portals) into an iframe-ready
- * configuration while preserving the original URL.
+ * Normalizes a Playbook URL and returns embedding configuration for the In-App Viewer.
+ * Supports Google Drive folders/files, Google Docs/Sheets/Slides, PDFs, YouTube, and general websites.
  */
-export function getEmbedConfig(rawUrl: string, options: EmbedOptions = {}): EmbedConfig {
-  const originalUrl = (rawUrl || '').trim();
-  const folderView = options.folderView === 'list' ? 'list' : 'grid';
+export function getEmbedConfig(
+  rawUrl: string,
+  options: EmbedConfigOptions = {}
+): EmbedConfig | null {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
 
-  if (!originalUrl) {
-    return {
-      embedUrl: '',
-      type: 'website',
-      originalUrl: '',
-      isLikelyBlocked: true,
-    };
-  }
+  // Ensure a valid http/https URL (if user forgot scheme, default safely only when no scheme exists)
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+  if (!isSafeHttpUrl(candidate)) return null;
 
   let parsed: URL;
   try {
-    parsed = new URL(originalUrl);
+    parsed = new URL(candidate);
   } catch {
-    return {
-      embedUrl: '',
-      type: 'website',
-      originalUrl,
-      isLikelyBlocked: true,
-    };
+    return null;
   }
 
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return {
-      embedUrl: '',
-      type: 'website',
-      originalUrl,
-      isLikelyBlocked: true,
-    };
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  const path = parsed.pathname;
+  const originalUrl = parsed.toString();
+  const host = parsed.hostname.replace(/^www\./i, '');
+  const folderView = options.folderView === 'list' ? 'list' : 'grid';
 
   // 1. Google Drive Folder & File
-  if (host === 'drive.google.com') {
-    // Already an embedded folder view link
-    if (path === '/embeddedfolderview') {
-      const id = parsed.searchParams.get('id')?.trim();
-      if (id) {
-        return {
-          embedUrl: `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(id)}#${folderView}`,
-          type: 'gdrive-folder',
-          originalUrl,
-          isLikelyBlocked: false,
-          folderId: id,
-        };
-      }
-    }
-
-    // Folder share link: /drive/folders/<ID> or /drive/u/0/folders/<ID>
-    const folderMatch = path.match(/\/drive\/(?:u\/\d+\/)?folders\/([a-zA-Z0-9_-]+)/);
+  if (/^drive\.google\.com$/i.test(parsed.hostname)) {
+    const folderMatch = parsed.pathname.match(/\/drive\/(?:u\/\d+\/)?folders\/([a-zA-Z0-9_-]+)/);
     if (folderMatch?.[1]) {
-      const folderId = folderMatch[1];
       return {
-        embedUrl: `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}#${folderView}`,
-        type: 'gdrive-folder',
+        embedUrl: `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(
+          folderMatch[1]
+        )}#${folderView}`,
+        type: 'drive_folder',
         originalUrl,
         isLikelyBlocked: false,
-        folderId,
+        host,
       };
     }
 
-    // File share link: /file/d/<ID>/... or /file/u/0/d/<ID>/...
-    const fileMatch = path.match(/\/file\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/);
+    const fileMatch = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
     if (fileMatch?.[1]) {
       return {
         embedUrl: `https://drive.google.com/file/d/${encodeURIComponent(fileMatch[1])}/preview`,
-        type: 'gdrive-file',
+        type: 'drive_file',
         originalUrl,
         isLikelyBlocked: false,
+        host,
       };
     }
 
-    // open?id=<ID> or uc?export=...&id=<ID>
-    if (path === '/open' || path === '/uc') {
-      const id = parsed.searchParams.get('id')?.trim();
-      if (id) {
-        return {
-          embedUrl: `https://drive.google.com/file/d/${encodeURIComponent(id)}/preview`,
-          type: 'gdrive-file',
-          originalUrl,
-          isLikelyBlocked: false,
-        };
-      }
+    const idParam = parsed.searchParams.get('id');
+    if (
+      idParam &&
+      /^[a-zA-Z0-9_-]+$/.test(idParam) &&
+      (parsed.pathname === '/open' || parsed.pathname === '/uc')
+    ) {
+      return {
+        embedUrl: `https://drive.google.com/file/d/${encodeURIComponent(idParam)}/preview`,
+        type: 'drive_file',
+        originalUrl,
+        isLikelyBlocked: false,
+        host,
+      };
     }
+  }
 
-    // Unrecognized Drive link (e.g. drive root /my-drive) cannot be iframed reliably
+  // 2. Google Docs / Sheets / Slides
+  if (/^docs\.google\.com$/i.test(parsed.hostname)) {
+    const docsMatch = parsed.pathname.match(
+      /\/(document|spreadsheets|presentation)\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/
+    );
+    if (docsMatch?.[1] && docsMatch?.[2]) {
+      return {
+        embedUrl: `https://docs.google.com/${docsMatch[1]}/d/${encodeURIComponent(
+          docsMatch[2]
+        )}/preview`,
+        type: 'google_docs',
+        originalUrl,
+        isLikelyBlocked: false,
+        host,
+      };
+    }
+  }
+
+  // 3. YouTube
+  const youtubeId = extractYouTubeId(parsed);
+  if (youtubeId) {
     return {
-      embedUrl: upgradeToHttps(parsed),
-      type: 'website',
+      embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(youtubeId)}`,
+      type: 'youtube',
       originalUrl,
-      isLikelyBlocked: true,
+      isLikelyBlocked: false,
+      host,
     };
   }
 
-  // 2. Google Docs / Sheets / Slides
-  if (host === 'docs.google.com') {
-    const docMatch = path.match(/^\/(document|spreadsheets|presentation)\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/);
-    if (docMatch?.[1] && docMatch?.[2]) {
-      return {
-        embedUrl: `https://docs.google.com/${docMatch[1]}/d/${encodeURIComponent(docMatch[2])}/preview`,
-        type: 'google-docs',
-        originalUrl,
-        isLikelyBlocked: false,
-      };
-    }
-
-    if (path === '/gview') {
-      return {
-        embedUrl: upgradeToHttps(parsed),
-        type: 'pdf',
-        originalUrl,
-        isLikelyBlocked: false,
-      };
-    }
+  // Upgrade http:// to https:// for iframe embed to prevent mixed-content blocking
+  const upgradedUrl = new URL(parsed.toString());
+  if (upgradedUrl.protocol === 'http:') {
+    upgradedUrl.protocol = 'https:';
   }
-
-  // 3. YouTube Links (watch?v=, youtu.be/, shorts/, live/, embed/)
-  if (
-    host === 'youtube.com' ||
-    host === 'www.youtube.com' ||
-    host === 'm.youtube.com' ||
-    host === 'youtu.be'
-  ) {
-    let videoId = '';
-    if (host === 'youtu.be') {
-      videoId = path.replace(/^\/+/, '').split('/')[0] || '';
-    } else if (path === '/watch') {
-      videoId = parsed.searchParams.get('v') || '';
-    } else {
-      const ytMatch = path.match(/^\/(?:embed|shorts|live|v)\/([a-zA-Z0-9_-]+)/);
-      videoId = ytMatch?.[1] || '';
-    }
-
-    if (videoId && /^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) {
-      return {
-        embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(videoId)}`,
-        type: 'youtube',
-        originalUrl,
-        isLikelyBlocked: false,
-      };
-    }
-  }
+  const embedTargetUrl = upgradedUrl.toString();
 
   // 4. Direct PDF Files (*.pdf)
-  const upgradedUrl = upgradeToHttps(parsed);
-  if (path.toLowerCase().endsWith('.pdf')) {
-    const gviewUrl = `https://docs.google.com/gview?url=${encodeURIComponent(upgradedUrl)}&embedded=true`;
+  if (/\.pdf$/i.test(parsed.pathname)) {
+    const gviewUrl = `https://docs.google.com/gview?url=${encodeURIComponent(
+      originalUrl
+    )}&embedded=true`;
     return {
-      embedUrl: options.pdfViewer ? gviewUrl : upgradedUrl,
-      fallbackEmbedUrl: gviewUrl,
+      embedUrl: options.usePdfFallback ? gviewUrl : embedTargetUrl,
       type: 'pdf',
       originalUrl,
       isLikelyBlocked: false,
+      host,
+      fallbackUrl: gviewUrl,
     };
   }
 
   // 5. General Websites & Government Portals (.go.id, .id, .com, etc.)
-  const isLikelyGovBlocked = host.endsWith('.go.id');
   return {
-    embedUrl: upgradedUrl,
+    embedUrl: embedTargetUrl,
     type: 'website',
     originalUrl,
-    isLikelyBlocked: isLikelyGovBlocked,
+    isLikelyBlocked: isLikelyBlockedHost(parsed.hostname),
+    host,
   };
 }

@@ -1,70 +1,87 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
-  BookOpen,
   ExternalLink,
+  FileText,
+  Globe,
+  LayoutGrid,
+  List,
   Loader2,
   RefreshCw,
   RotateCw,
-  LayoutGrid,
-  List,
   ShieldAlert,
-  FileText,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import {
-  getEmbedConfig,
-  getDisplayHost,
-  isSafeHttpUrl,
-  type EmbedType,
-} from '@/utils/embedUrl';
+import { getEmbedConfig, isSafeHttpUrl } from '@/utils/embedUrl';
 
-export interface PlaybookItem {
+interface PlaybookItem {
   id: string;
   title: string;
   url: string;
   logo_url: string;
+  open_mode?: 'viewer' | 'external';
   is_active: number;
   sort_order: number;
-  open_mode?: 'viewer' | 'external';
 }
 
-export function convertToEmbedUrl(rawUrl: string): string {
-  return getEmbedConfig(rawUrl).embedUrl;
+type EmbedCheckStatus = 'idle' | 'checking' | 'embeddable' | 'blocked';
+
+function getSafeImageSrc(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return '';
+  if (clean.startsWith('data:image/')) {
+    return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(clean)
+      ? clean
+      : '';
+  }
+  if (clean.startsWith('/') && !clean.startsWith('//')) {
+    return clean;
+  }
+  return isSafeHttpUrl(clean) ? clean : '';
 }
 
-type ViewerPhase = 'checking' | 'iframe' | 'blocked';
-
-const DIRECT_EMBED_TYPES: ReadonlySet<EmbedType> = new Set([
-  'gdrive-folder',
-  'gdrive-file',
-  'google-docs',
-  'youtube',
-]);
-
-function AppIcon({ src, title }: { src: string; title: string }) {
-  const [hasError, setHasError] = useState(false);
+function AppIcon({
+  logoUrl,
+  title,
+  size = 'md',
+}: {
+  logoUrl: string;
+  title: string;
+  size?: 'md' | 'lg';
+}) {
+  const [failed, setFailed] = useState(false);
+  const safeSrc = getSafeImageSrc(logoUrl);
 
   useEffect(() => {
-    setHasError(false);
-  }, [src]);
+    setFailed(false);
+  }, [logoUrl]);
 
-  if (!src || hasError) {
+  const boxClass =
+    size === 'lg'
+      ? 'w-20 h-20 rounded-2xl'
+      : 'w-16 h-16 sm:w-20 sm:h-20 rounded-2xl';
+  const iconClass =
+    size === 'lg' ? 'w-10 h-10' : 'w-8 h-8 sm:w-9 sm:h-9';
+
+  if (!safeSrc || failed) {
     return (
-      <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 shadow-md shadow-emerald-600/20 flex items-center justify-center border border-white/40 dark:border-white/10">
-        <BookOpen className="h-7 w-7 sm:h-8 sm:w-8 text-white" />
+      <div
+        className={`${boxClass} bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-md flex items-center justify-center border border-white/40 dark:border-slate-700/60`}
+      >
+        <LayoutGrid className={iconClass} />
       </div>
     );
   }
 
   return (
-    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-white dark:bg-slate-800 shadow-md shadow-slate-900/10 dark:shadow-black/30 overflow-hidden flex items-center justify-center border border-slate-200/80 dark:border-slate-700/80">
+    <div
+      className={`${boxClass} bg-white dark:bg-slate-800 shadow-md overflow-hidden border border-slate-200/80 dark:border-slate-700 flex items-center justify-center`}
+    >
       <img
-        src={src}
+        src={safeSrc}
         alt={title}
-        className="h-full w-full object-cover"
-        loading="lazy"
-        onError={() => setHasError(true)}
+        onError={() => setFailed(true)}
+        className="w-full h-full object-cover"
       />
     </div>
   );
@@ -72,41 +89,30 @@ function AppIcon({ src, title }: { src: string; title: string }) {
 
 export default function UserPlaybook() {
   const [items, setItems] = useState<PlaybookItem[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
-  const [activeItem, setActiveItem] = useState<PlaybookItem | null>(null);
-  const [viewerPhase, setViewerPhase] = useState<ViewerPhase>('checking');
-  const [blockReason, setBlockReason] = useState('');
-  const [iframeLoading, setIframeLoading] = useState(false);
-  const [iframeKey, setIframeKey] = useState(0);
+  const [selected, setSelected] = useState<PlaybookItem | null>(null);
   const [folderView, setFolderView] = useState<'grid' | 'list'>('grid');
   const [usePdfFallback, setUsePdfFallback] = useState(false);
+  const [embedStatus, setEmbedStatus] = useState<EmbedCheckStatus>('idle');
+  const [blockedReason, setBlockedReason] = useState('');
   const [forceIframe, setForceIframe] = useState(false);
-
-  const activeConfig = useMemo(() => {
-    if (!activeItem) return null;
-    return getEmbedConfig(activeItem.url, {
-      folderView,
-      pdfViewer: usePdfFallback,
-    });
-  }, [activeItem, folderView, usePdfFallback]);
+  const [iframeLoading, setIframeLoading] = useState(true);
+  const [iframeKey, setIframeKey] = useState(0);
 
   const fetchPlaybooks = async () => {
-    setIsLoading(true);
-    setErrorMsg('');
+    setLoading(true);
+    setError('');
     try {
       const res = await fetch('/api/playbooks', { cache: 'no-store' });
-      if (!res.ok) {
-        throw new Error('Gagal memuat daftar Playbook');
-      }
+      if (!res.ok) throw new Error('Gagal memuat daftar Playbook.');
       const data = await res.json();
       setItems(Array.isArray(data) ? data : []);
-    } catch (error) {
-      console.error('Failed to load playbooks:', error);
-      setErrorMsg('Gagal memuat daftar Playbook. Silakan coba lagi.');
+    } catch {
+      setError('Tidak dapat memuat Playbook saat ini. Silakan coba lagi.');
     } finally {
-      setIsLoading(false);
+      setLoading(false);
     }
   };
 
@@ -114,398 +120,403 @@ export default function UserPlaybook() {
     fetchPlaybooks();
   }, []);
 
+  const embedConfig = useMemo(() => {
+    if (!selected) return null;
+    return getEmbedConfig(selected.url, { folderView, usePdfFallback });
+  }, [selected, folderView, usePdfFallback]);
+
   useEffect(() => {
-    if (!activeItem) return;
+    if (!selected) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setActiveItem(null);
-      }
+      if (e.key === 'Escape') setSelected(null);
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeItem]);
+  }, [selected]);
 
-  // Smart embeddability check when opening an item in the In-App Viewer
+  // Run fast backend embed-check for general websites; trusted embed types load immediately
   useEffect(() => {
-    if (!activeItem || !activeConfig) return;
-
-    if (!activeConfig.embedUrl) {
-      setViewerPhase('blocked');
-      setBlockReason('Alamat tautan tidak valid.');
-      setIframeLoading(false);
+    if (!selected || !embedConfig) {
+      setEmbedStatus('idle');
+      setBlockedReason('');
       return;
     }
 
-    if (forceIframe || DIRECT_EMBED_TYPES.has(activeConfig.type) || (activeConfig.type === 'pdf' && usePdfFallback)) {
-      setViewerPhase('iframe');
-      setBlockReason('');
-      setIframeLoading(true);
+    if (
+      embedConfig.type === 'drive_folder' ||
+      embedConfig.type === 'drive_file' ||
+      embedConfig.type === 'google_docs' ||
+      embedConfig.type === 'youtube' ||
+      embedConfig.type === 'pdf'
+    ) {
+      setEmbedStatus('embeddable');
+      setBlockedReason('');
       return;
     }
 
+    let cancelled = false;
     const controller = new AbortController();
-    setViewerPhase('checking');
-    setBlockReason('');
-    setIframeLoading(false);
 
-    const runCheck = async () => {
-      try {
-        const res = await fetch(
-          `/api/playbooks/check-embed?url=${encodeURIComponent(activeConfig.embedUrl)}`,
-          { signal: controller.signal, cache: 'no-store' }
-        );
-        if (!res.ok) {
-          throw new Error('Embed check failed');
-        }
-        const data = await res.json();
-        if (controller.signal.aborted) return;
+    setEmbedStatus('checking');
+    setBlockedReason('');
 
-        if (data?.embeddable) {
-          setViewerPhase('iframe');
-          setIframeLoading(true);
+    fetch(
+      `/api/playbooks/check-embed?url=${encodeURIComponent(embedConfig.embedUrl)}`,
+      { signal: controller.signal, cache: 'no-store' }
+    )
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (data && data.embeddable === false) {
+          setEmbedStatus('blocked');
+          setBlockedReason(typeof data.reason === 'string' ? data.reason : '');
         } else {
-          setViewerPhase('blocked');
-          setBlockReason(typeof data?.reason === 'string' ? data.reason : '');
+          setEmbedStatus('embeddable');
+          setBlockedReason('');
         }
-      } catch (err: any) {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
-        // If check endpoint fails on a PDF, fall back smoothly to Google Docs Viewer
-        if (activeConfig.type === 'pdf' && activeConfig.fallbackEmbedUrl) {
-          setUsePdfFallback(true);
-          setViewerPhase('iframe');
-          setIframeLoading(true);
-          return;
+      })
+      .catch((err) => {
+        if (cancelled || err?.name === 'AbortError') return;
+        if (embedConfig.isLikelyBlocked) {
+          setEmbedStatus('blocked');
+          setBlockedReason('Situs tidak dapat diverifikasi.');
+        } else {
+          setEmbedStatus('embeddable');
+          setBlockedReason('');
         }
-        setViewerPhase('blocked');
-        setBlockReason('Tidak dapat memverifikasi izin tampilan situs.');
-      }
-    };
+      });
 
-    runCheck();
-    return () => controller.abort();
-  }, [activeItem, activeConfig?.embedUrl, activeConfig?.type, forceIframe, usePdfFallback]);
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [selected?.id, embedConfig?.embedUrl, embedConfig?.type, embedConfig?.isLikelyBlocked]);
 
   const handleOpenItem = (item: PlaybookItem) => {
+    const config = getEmbedConfig(item.url);
+    if (!config) return;
     setFolderView('grid');
-    setUsePdfFallback(false);
+    // Default to Google Docs Viewer fallback on narrow mobile viewports for PDFs
+    const isNarrowMobile =
+      typeof window !== 'undefined' && window.innerWidth < 768;
+    setUsePdfFallback(config.type === 'pdf' && isNarrowMobile);
     setForceIframe(false);
-    setBlockReason('');
-    setViewerPhase('checking');
     setIframeLoading(true);
     setIframeKey((k) => k + 1);
-    setActiveItem(item);
+    setSelected(item);
   };
 
-  const handleReloadIframe = () => {
-    if (viewerPhase === 'blocked') {
-      setForceIframe(true);
-      setViewerPhase('iframe');
-    }
+  const handleReloadViewer = () => {
+    setForceIframe(true);
     setIframeLoading(true);
     setIframeKey((k) => k + 1);
   };
 
-  const handleToggleFolderView = () => {
-    setFolderView((prev) => (prev === 'grid' ? 'list' : 'grid'));
+  const handleToggleFolderView = (view: 'grid' | 'list') => {
+    if (folderView === view) return;
+    setFolderView(view);
     setIframeLoading(true);
     setIframeKey((k) => k + 1);
   };
 
-  const handleTogglePdfViewer = () => {
+  const handleTogglePdfMode = () => {
     setUsePdfFallback((prev) => !prev);
-    setForceIframe(false);
     setIframeLoading(true);
     setIframeKey((k) => k + 1);
   };
 
-  const safeActiveHref = activeItem && isSafeHttpUrl(activeItem.url) ? activeItem.url : '#';
+  const showIframe =
+    embedConfig && (embedStatus === 'embeddable' || forceIframe);
+  const showLaunchCard =
+    embedConfig && embedStatus === 'blocked' && !forceIframe;
 
   return (
-    <div className="min-h-full bg-slate-50 dark:bg-slate-950 px-4 pt-6 pb-8">
-      <div className="max-w-3xl mx-auto space-y-6">
-        {/* Header */}
-        <div className="flex items-center justify-between pr-12">
-          <div className="space-y-0.5">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50 flex items-center gap-2">
-              <LayoutGrid className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
-              Playbook
-            </h1>
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              Pusat aplikasi, panduan, dan dokumen kerja.
-            </p>
-          </div>
-          <Button
-            variant="outline"
-            size="icon-sm"
-            onClick={fetchPlaybooks}
-            disabled={isLoading}
-            title="Muat ulang daftar"
-            className="rounded-full shrink-0"
-          >
-            <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
-          </Button>
+    <div className="min-h-full max-w-4xl mx-auto px-4 pt-6 pb-8">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-3 mb-6 pr-12">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+            Playbook
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+            Pusat tautan layanan, portal, dan dokumen penting
+          </p>
         </div>
-
-        {/* Content */}
-        {isLoading ? (
-          <div className="flex flex-col items-center justify-center py-20 gap-3 text-slate-500 dark:text-slate-400">
-            <Loader2 className="h-7 w-7 animate-spin text-emerald-600 dark:text-emerald-400" />
-            <p className="text-sm">Memuat Playbook...</p>
-          </div>
-        ) : errorMsg ? (
-          <div className="rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 p-6 text-center space-y-3">
-            <p className="text-sm text-rose-700 dark:text-rose-300">{errorMsg}</p>
-            <Button variant="outline" size="sm" onClick={fetchPlaybooks}>
-              <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-              Coba Lagi
-            </Button>
-          </div>
-        ) : items.length === 0 ? (
-          <div className="rounded-3xl border border-dashed border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 py-16 px-6 text-center">
-            <div className="mx-auto mb-3 h-14 w-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 flex items-center justify-center">
-              <BookOpen className="h-7 w-7 text-emerald-600 dark:text-emerald-400" />
-            </div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Belum ada Playbook tersedia
-            </h2>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-xs mx-auto">
-              Admin belum menambahkan tautan aktif saat ini. Silakan periksa kembali nanti.
-            </p>
-          </div>
-        ) : (
-          <div className="rounded-3xl bg-white/70 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800/80 p-5 sm:p-7 shadow-sm">
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-x-4 gap-y-6">
-              {items.map((item) => {
-                const isExternal = item.open_mode === 'external' && isSafeHttpUrl(item.url);
-                const tileContent = (
-                  <>
-                    <div className="relative transition-shadow duration-150 rounded-2xl group-hover:shadow-lg group-hover:shadow-emerald-500/15">
-                      <AppIcon src={item.logo_url} title={item.title} />
-                      {isExternal && (
-                        <span
-                          className="absolute -bottom-1 -right-1 h-5 w-5 rounded-full bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 flex items-center justify-center shadow ring-2 ring-white dark:ring-slate-900"
-                          title="Dibuka langsung di browser"
-                        >
-                          <ExternalLink className="h-2.5 w-2.5" />
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-xs font-medium text-slate-700 dark:text-slate-200 text-center leading-tight line-clamp-2 max-w-[92px]">
-                      {item.title}
-                    </span>
-                  </>
-                );
-
-                if (isExternal) {
-                  return (
-                    <a
-                      key={item.id}
-                      href={item.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="group flex flex-col items-center gap-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-2xl py-1 transition-transform duration-150 active:scale-95 hover:-translate-y-0.5"
-                    >
-                      {tileContent}
-                    </a>
-                  );
-                }
-
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleOpenItem(item)}
-                    className="group flex flex-col items-center gap-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-2xl py-1 transition-transform duration-150 active:scale-95 hover:-translate-y-0.5"
-                  >
-                    {tileContent}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
+        <Button
+          variant="outline"
+          size="icon-sm"
+          onClick={fetchPlaybooks}
+          disabled={loading}
+          title="Muat ulang"
+          className="shrink-0"
+        >
+          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+        </Button>
       </div>
 
+      {/* Content */}
+      {loading ? (
+        <div className="flex flex-col items-center justify-center py-20 text-slate-500 dark:text-slate-400">
+          <Loader2 className="h-7 w-7 animate-spin text-emerald-600 mb-3" />
+          <p className="text-sm">Memuat pintasan Playbook...</p>
+        </div>
+      ) : error ? (
+        <div className="flex flex-col items-center justify-center py-16 text-center rounded-2xl border border-red-200 dark:border-red-900/50 bg-red-50/70 dark:bg-red-950/20 px-4">
+          <p className="text-sm text-red-700 dark:text-red-300 font-medium">{error}</p>
+          <Button variant="outline" size="sm" className="mt-4" onClick={fetchPlaybooks}>
+            Coba Lagi
+          </Button>
+        </div>
+      ) : items.length === 0 ? (
+        <div className="flex flex-col items-center justify-center py-20 text-center rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 px-4">
+          <div className="w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-3">
+            <LayoutGrid className="w-7 h-7" />
+          </div>
+          <p className="font-semibold text-slate-800 dark:text-slate-100">
+            Belum ada pintasan aktif
+          </p>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-xs">
+            Tautan dan dokumen dari admin akan muncul di sini.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-x-4 gap-y-6">
+          {items.map((item) => {
+            const safeUrl = isSafeHttpUrl(item.url) ? item.url : '';
+            const isExternal = item.open_mode === 'external' && Boolean(safeUrl);
+
+            const inner = (
+              <>
+                <div className="relative group-hover:-translate-y-0.5 transition-transform">
+                  <AppIcon logoUrl={item.logo_url} title={item.title} />
+                  {isExternal && (
+                    <span
+                      className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-xs flex items-center justify-center text-slate-500 dark:text-slate-300"
+                      title="Dibuka di browser"
+                    >
+                      <ExternalLink className="w-2.5 h-2.5" />
+                    </span>
+                  )}
+                </div>
+                <span className="mt-2 text-xs sm:text-[13px] font-medium text-slate-700 dark:text-slate-200 leading-snug line-clamp-2 max-w-[96px] group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">
+                  {item.title}
+                </span>
+              </>
+            );
+
+            if (isExternal) {
+              return (
+                <a
+                  key={item.id}
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="group flex flex-col items-center text-center focus:outline-none active:scale-95 transition-transform"
+                >
+                  {inner}
+                </a>
+              );
+            }
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleOpenItem(item)}
+                className="group flex flex-col items-center text-center focus:outline-none active:scale-95 transition-transform"
+              >
+                {inner}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Full-screen In-App Viewer Modal */}
-      {activeItem && activeConfig && (
+      {selected && embedConfig && (
         <div
-          className="fixed inset-0 z-[60] flex flex-col bg-white dark:bg-slate-950 animate-in fade-in-0 duration-150"
+          className="fixed inset-0 z-[60] bg-white dark:bg-slate-950 flex flex-col"
           role="dialog"
           aria-modal="true"
-          aria-label={activeItem.title}
+          aria-label={selected.title}
         >
           {/* Compact Top Bar */}
-          <header className="flex items-center justify-between gap-2 h-14 px-3 sm:px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center justify-between gap-2 px-2.5 sm:px-4 h-14 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
               <Button
                 variant="ghost"
                 size="icon-sm"
-                onClick={() => setActiveItem(null)}
-                title="Kembali"
+                onClick={() => setSelected(null)}
+                title="Kembali / Tutup"
                 className="shrink-0"
               >
                 <ArrowLeft className="h-5 w-5" />
               </Button>
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-slate-900 dark:text-slate-50 truncate">
-                  {activeItem.title}
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate leading-tight">
+                  {selected.title}
                 </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {getDisplayHost(activeItem.url)}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate leading-tight">
+                  {embedConfig.host}
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
-              {activeConfig.type === 'gdrive-folder' && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={handleToggleFolderView}
-                  title={folderView === 'grid' ? 'Ubah ke tampilan Daftar' : 'Ubah ke tampilan Grid'}
-                  className="h-8 px-2 text-xs gap-1 text-slate-600 dark:text-slate-300"
-                >
-                  {folderView === 'grid' ? (
-                    <>
-                      <List className="h-4 w-4" />
-                      <span className="hidden sm:inline">List</span>
-                    </>
-                  ) : (
-                    <>
-                      <LayoutGrid className="h-4 w-4" />
-                      <span className="hidden sm:inline">Grid</span>
-                    </>
-                  )}
-                </Button>
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              {embedConfig.type === 'drive_folder' && (
+                <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 mr-1">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleFolderView('grid')}
+                    title="Tampilan Grid"
+                    className={`p-1 rounded-md transition-colors ${
+                      folderView === 'grid'
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleFolderView('list')}
+                    title="Tampilan Daftar"
+                    className={`p-1 rounded-md transition-colors ${
+                      folderView === 'list'
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <List className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               )}
 
-              {activeConfig.type === 'pdf' && activeConfig.fallbackEmbedUrl && (
+              {embedConfig.type === 'pdf' && (
                 <Button
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
-                  onClick={handleTogglePdfViewer}
-                  title={usePdfFallback ? 'Tampilkan PDF langsung' : 'Gunakan Google Docs Viewer'}
-                  className="h-8 px-2 text-xs gap-1 text-slate-600 dark:text-slate-300"
+                  onClick={handleTogglePdfMode}
+                  title={
+                    usePdfFallback
+                      ? 'Gunakan tampilan PDF bawaan'
+                      : 'Gunakan Google Docs Viewer'
+                  }
+                  className="text-[11px] h-7 px-2 inline-flex items-center"
                 >
-                  <FileText className="h-4 w-4" />
-                  <span className="hidden sm:inline">{usePdfFallback ? 'PDF Asli' : 'Docs Viewer'}</span>
+                  <FileText className="h-3.5 w-3.5 sm:mr-1" />
+                  <span className="hidden sm:inline">
+                    {usePdfFallback ? 'PDF Asli' : 'Docs Viewer'}
+                  </span>
                 </Button>
               )}
 
               <Button
                 variant="ghost"
                 size="icon-sm"
-                onClick={handleReloadIframe}
-                title="Muat ulang halaman"
+                onClick={handleReloadViewer}
+                title="Muat Ulang"
               >
-                <RotateCw className={`h-4 w-4 ${viewerPhase === 'checking' || iframeLoading ? 'animate-spin' : ''}`} />
+                <RotateCw
+                  className={`h-4 w-4 ${
+                    embedStatus === 'checking' || (showIframe && iframeLoading)
+                      ? 'animate-spin'
+                      : ''
+                  }`}
+                />
               </Button>
 
               <a
-                href={safeActiveHref}
+                href={embedConfig.originalUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                title="Buka tautan di tab browser baru"
+                title="Buka di Browser"
               >
                 <span className="hidden sm:inline">Buka di Browser</span>
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
             </div>
-          </header>
+          </div>
 
-          {/* Body: Checking / Branded Launch Card / Iframe */}
+          {/* Main Viewer Body */}
           <div className="relative flex-1 bg-slate-100 dark:bg-slate-900 overflow-hidden">
-            {viewerPhase === 'checking' && (
-              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-white dark:bg-slate-950 px-6 text-center">
-                <Loader2 className="h-8 w-8 animate-spin text-emerald-600 dark:text-emerald-400" />
-                <div className="space-y-1">
-                  <p className="text-sm font-medium text-slate-800 dark:text-slate-100">
-                    Menyiapkan tampilan...
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Memeriksa dukungan embed untuk {getDisplayHost(activeItem.url)}
-                  </p>
-                </div>
+            {embedStatus === 'checking' && !forceIframe && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-white dark:bg-slate-950 px-6 text-center">
+                <Loader2 className="h-8 w-8 animate-spin text-emerald-600 mb-3" />
+                <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                  Memeriksa kompatibilitas situs...
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  {embedConfig.host}
+                </p>
               </div>
             )}
 
-            {viewerPhase === 'blocked' && (
-              <div className="h-full w-full flex items-center justify-center p-5 bg-slate-50 dark:bg-slate-950">
-                <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-lg p-7 text-center space-y-5">
-                  <div className="flex justify-center">
-                    <AppIcon src={activeItem.logo_url} title={activeItem.title} />
-                  </div>
+            {showLaunchCard && (
+              <div className="w-full h-full flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
+                <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-lg p-7 text-center flex flex-col items-center">
+                  <AppIcon logoUrl={selected.logo_url} title={selected.title} size="lg" />
 
-                  <div className="space-y-1.5">
-                    <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50 leading-snug">
-                      {activeItem.title}
-                    </h2>
-                    <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400 break-all">
-                      {getDisplayHost(activeItem.url)}
-                    </p>
-                  </div>
+                  <h2 className="mt-4 text-lg font-bold text-slate-900 dark:text-slate-50 leading-snug">
+                    {selected.title}
+                  </h2>
+                  <p className="mt-1 inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>{embedConfig.host}</span>
+                  </p>
 
-                  <div className="rounded-2xl bg-amber-50/80 dark:bg-amber-500/10 border border-amber-200/70 dark:border-amber-500/20 p-3.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5 text-left">
-                    <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                    <div className="space-y-1">
-                      <p className="font-medium leading-relaxed">
+                  <div className="mt-5 w-full rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 px-4 py-3 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5 text-left">
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <div>
+                      <p className="leading-relaxed">
                         Situs ini tidak mengizinkan tampilan di dalam bingkai aplikasi demi keamanan.
                       </p>
-                      {blockReason && (
-                        <p className="text-[11px] opacity-80 leading-relaxed">{blockReason}</p>
+                      {blockedReason && (
+                        <p className="mt-1 text-[11px] opacity-80">{blockedReason}</p>
                       )}
                     </div>
                   </div>
 
-                  <div className="space-y-2.5 pt-1">
-                    <a
-                      href={safeActiveHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-semibold text-sm h-11 px-4 shadow-sm shadow-emerald-600/20 transition-all"
-                    >
-                      Buka Situs Sekarang
-                      <ExternalLink className="h-4 w-4" />
-                    </a>
+                  <a
+                    href={embedConfig.originalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-6 w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white font-semibold text-sm px-5 py-3 shadow-sm transition-all"
+                  >
+                    <span>Buka Situs Sekarang</span>
+                    <ExternalLink className="w-4 h-4" />
+                  </a>
 
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="w-full text-xs text-slate-500 dark:text-slate-400"
-                      onClick={() => {
-                        setForceIframe(true);
-                        setViewerPhase('iframe');
-                        setIframeLoading(true);
-                        setIframeKey((k) => k + 1);
-                      }}
-                    >
-                      Coba Tampilkan di Viewer
-                    </Button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={handleReloadViewer}
+                    className="mt-3 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-4 transition-colors"
+                  >
+                    Tetap coba muat di dalam aplikasi
+                  </button>
                 </div>
               </div>
             )}
 
-            {viewerPhase === 'iframe' && (
+            {showIframe && (
               <>
                 {iframeLoading && (
-                  <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/85 dark:bg-slate-950/85 backdrop-blur-xs">
-                    <Loader2 className="h-7 w-7 animate-spin text-emerald-600 dark:text-emerald-400" />
+                  <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-white/85 dark:bg-slate-950/85 backdrop-blur-xs">
+                    <Loader2 className="h-7 w-7 animate-spin text-emerald-600 mb-2" />
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Memuat konten...
+                      Memuat halaman...
                     </p>
                   </div>
                 )}
                 <iframe
-                  key={`${activeItem.id}-${activeConfig.embedUrl}-${iframeKey}`}
-                  src={activeConfig.embedUrl}
-                  title={activeItem.title}
+                  key={iframeKey}
+                  src={embedConfig.embedUrl}
+                  title={selected.title}
                   className="w-full h-full border-0 bg-white"
-                  allow="autoplay; fullscreen; clipboard-read; clipboard-write; geolocation"
-                  referrerPolicy="no-referrer-when-downgrade"
                   onLoad={() => setIframeLoading(false)}
+                  referrerPolicy="no-referrer-when-downgrade"
+                  allow="autoplay; fullscreen; clipboard-read; clipboard-write; geolocation"
                 />
               </>
             )}

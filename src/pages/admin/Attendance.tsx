@@ -40,7 +40,6 @@ export interface Employee {
   office?: string;
   office2?: string;
   office3?: string;
-  offices?: string[];
 }
 
 export interface Shift {
